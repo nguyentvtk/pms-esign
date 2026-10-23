@@ -1,8 +1,16 @@
 // src/app/api/verify/route.js
+import crypto from 'crypto';
 import verifyPDF from '@qlever-llc/verify-pdf';
 
-const EXPECTED_SP_ID = "pms_esign_commune";
-const EXPECTED_TOKEN = "chuoi_bi_mat_khong_ai_biet_123";
+const EXPECTED_SP_ID = process.env.PMS_SP_ID || "pms_esign_commune";
+const EXPECTED_TOKEN = process.env.PMS_VERIFY_TOKEN || "chuoi_bi_mat_khong_ai_biet_123";
+
+function safeEqual(a, b) {
+  const sA = String(a || '');
+  const sB = String(b || '');
+  if (sA.length !== sB.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sA), Buffer.from(sB));
+}
 
 // Hàm khôi phục chuỗi Tiếng Việt bị lỗi font (mojibake) do decode sai sang Latin1
 function cleanMojibake(str) {
@@ -49,8 +57,8 @@ export async function POST(request) {
   try {
     const { sp_id, token, file_base64 } = await request.json();
 
-    // 1. Kiểm tra thông tin định danh (Bảo mật tầng API)
-    if (sp_id !== EXPECTED_SP_ID || token !== EXPECTED_TOKEN) {
+    // 1. Kiểm tra thông tin định danh (Bảo mật tầng API, chống timing attack)
+    if (!safeEqual(sp_id, EXPECTED_SP_ID) || !safeEqual(token, EXPECTED_TOKEN)) {
       return Response.json({ message: 'Unauthorized: Sai mã định danh hoặc token bảo mật.' }, { status: 401 });
     }
 

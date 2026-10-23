@@ -239,6 +239,20 @@ export default function Page() {
               if (!res.ok) { showAlert('uploadResultAlert', 'danger', '❌ Lỗi: ' + (res.message || 'Không xác định')); return; }
               const d = res.data || {};
               const emailOk = d.emailStatus && d.emailStatus.indexOf('Đã gửi') === 0;
+              // Đồng bộ sang hàng đợi tiếp nhận Hồ sơ công trình điện tử (eSign.Files)
+              fetch('/api/intake-bridge', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  canonical_project_id: String(maDA).trim(),
+                  package_code: String(maGT).trim(),
+                  submitter_email: state.profile?.email || '',
+                  document_title: d.name || f.name,
+                  file_name: d.name || f.name,
+                  file_base64: payload.dataBase64,
+                  external_submission_id: d.id || '',
+                }),
+              }).catch(() => {});
               showAlert('uploadResultAlert', 'success',
                 '<b>✅ Thành công!</b><br>📄 File: ' + (d.name||'') +
                 '<br>Trạng thái email: ' + (emailOk ? '✅ OK' : '⚠️ ' + (d.emailStatus||'')) +
