@@ -702,9 +702,36 @@ async function viewImport(){
   $('#vw').innerHTML = head('Nhập liệu dự án', 'Khai báo nguồn (Google Sheets hoặc Excel) và vùng/ô cần lấy. Khi nguồn có dữ liệu mới, chỉ cần bấm Cập nhật.')
     + '<div class="row" style="margin-bottom:14px"><button class="btn primary" data-act="srcNew">' + ico('plus', 'sm') + ' Thêm nguồn dữ liệu</button><button class="btn" data-act="srcRunAll">' + ico('refresh', 'sm') + ' Cập nhật tất cả</button>'
     + '<button class="btn" data-act="syncFolders">' + ico('folder', 'sm') + ' Chuẩn hóa thư mục Drive</button></div>'
-    + '<div class="list" id="srclist"><div class="skel"></div></div>';
+    + '<div class="list" id="srclist"><div class="skel"></div></div>'
+    + '<h3 class="sec" style="margin-top:26px">Gói thầu &amp; nhà thầu từ bảng Quản lý dự án</h3><div id="pkgcard"><div class="skel"></div></div>';
   try { S.src = await call('importListSources', [S.token]); } catch (e) { $('#srclist').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return; }
   drawSrc();
+  try { S.pkg = await api('pkgSyncGet', S.token); drawPkg(); } catch (e) { $('#pkgcard').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+}
+function drawPkg(){
+  const p = S.pkg, c = p.cfg, k = p.ketQua;
+  $('#pkgcard').innerHTML = '<div class="glass flat card" style="border-radius:var(--r-lg)">'
+    + '<div class="hint" style="margin:0 0 12px">Lấy các trang “Gói thầu” và “Hợp đồng” trong bảng Quản lý dự án, quy về mã gói [Mã DA]-[LOẠI] (TVTK, TVTT, TCXD, TVGS, TVDT, BHCT, TDG, KT…) rồi điền vào sheet GoiThau cùng nhà thầu trúng thầu và email lấy từ danh bạ. Chỉ thêm/cập nhật, không xóa.</div>'
+    + '<label class="lbl">Liên kết Google Sheets (hoặc tệp Excel trên Drive)</label><input id="pk_ref" class="field" placeholder="https://docs.google.com/spreadsheets/d/…" value="' + esc(c.ref) + '">'
+    + '<div class="row" style="margin-top:10px;flex-wrap:nowrap"><div class="grow"><label class="lbl">Trang Gói thầu</label><input id="pk_gt" class="field" value="' + esc(c.tabGT) + '"></div>'
+    + '<div class="grow"><label class="lbl">Trang Hợp đồng</label><input id="pk_hd" class="field" value="' + esc(c.tabHD) + '"></div></div>'
+    + '<label class="row" style="margin-top:12px;gap:8px;cursor:pointer"><input type="checkbox" id="pk_cdt"' + (c.themCDT ? ' checked' : '') + '> <span>Tự thêm dòng “Chủ đầu tư_02a” cho dự án chưa có</span></label>'
+    + '<div class="pills" style="margin-top:12px">' + (p.trangThai ? '<span class="pill ' + (p.trangThai === 'OK' ? 'good' : 'bad') + '">' + esc(p.trangThai) + '</span>' : '<span class="pill">Chưa chạy</span>')
+    + (p.lanCuoi ? '<span class="pill">Lần cuối ' + esc(p.lanCuoi) + '</span>' : '') + (k ? '<span class="pill tint">+' + k.a + ' gói · ' + k.u + ' sửa</span>' : '') + '</div>'
+    + '<div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn" data-act="pkgPreview">' + ico('search', 'sm') + ' Xem trước</button>'
+    + '<button class="btn primary" data-act="pkgRun">' + ico('refresh', 'sm') + ' Cập nhật gói thầu</button></div></div>';
+}
+function pkgCfg(){
+  return { ref:$('#pk_ref').value, tabGT:$('#pk_gt').value, tabHD:$('#pk_hd').value, themCDT:$('#pk_cdt').checked };
+}
+function showPkgResult(r, title, done){
+  openSheet('<div class="head"><div class="grow"><h2>' + title + '</h2><div class="hint" style="margin:0">' + esc(r.nguon || '') + '</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="stats"><div class="stat glass flat"><b>' + r.added + '</b><span>Gói thầu mới</span></div><div class="stat glass flat"><b>' + r.updated + '</b><span>Gói thầu cập nhật</span></div>'
+    + '<div class="stat glass flat"><b>' + r.cdt + '</b><span>Chủ đầu tư thêm</span></div><div class="stat glass flat"><b>' + r.noEmailCount + '</b><span>Thiếu email nhà thầu</span></div></div>'
+    + (r.noEmailCount ? alertBox('info', 'Có ' + r.noEmailCount + ' gói đã có nhà thầu nhưng chưa có email. Bổ sung email trong tab Nhà thầu (danh bạ), rồi bấm Cập nhật lại — email sẽ tự điền.') : '')
+    + (r.warnings && r.warnings.length ? alertBox('warn', '<div>' + r.warnings.slice(0, 10).map(esc).join('<br>') + '</div>') : '')
+    + (r.samples && r.samples.length ? '<h3 class="sec">Chi tiết thay đổi</h3><div class="scroll-x glass inset" style="max-height:34vh"><table class="t"><tbody>' + r.samples.map(s => '<tr><td>' + esc(s.loai) + '</td><td>' + esc(s.ma) + '</td><td>' + esc(s.ten) + '</td><td>' + esc(s.nhaThau || '') + (s.cu ? ' <span style="color:var(--text-3)">(trước: ' + esc(s.cu) + ')</span>' : '') + '</td></tr>').join('') + '</tbody></table></div>' : '')
+    + '<div class="row" style="margin-top:18px;justify-content:flex-end">' + (done ? '' : '<button class="btn" data-act="closeSheet">Đóng</button><button class="btn primary" data-act="pkgRun">Áp dụng</button>') + (done ? '<button class="btn primary" data-act="closeSheet">Xong</button>' : '') + '</div>', true);
 }
 function drawSrc(){
   const L = S.src.sources;
@@ -881,6 +908,14 @@ const H = {
       const r = await call('ntSave', [S.token, o], 'Đang lưu…'); closeSheet();
       toast('Đã lưu nhà thầu' + (r.renamedPackages ? ' · cập nhật ' + r.renamedPackages + ' gói thầu' : '')); if (S.tab === 'contractors') viewContractors();
     } catch (e) { fail(e); }
+  },
+  async pkgPreview(){
+    const r = await call('pkgSyncPreview', [S.token, pkgCfg()], 'Đang đọc bảng Quản lý dự án…'); showPkgResult(r, 'Kết quả dự kiến', false);
+  },
+  async pkgRun(){
+    const r = await call('pkgSyncRun', [S.token, pkgCfg()], 'Đang cập nhật gói thầu & nhà thầu…');
+    showPkgResult(r, 'Đã cập nhật gói thầu', true);
+    S.pkg = await api('pkgSyncGet', S.token); if ($('#pkgcard')) drawPkg();
   },
   srcNew: () => openWizard(),
   srcEdit: t => openWizard(S.src.sources[+t.dataset.i]),

@@ -52,7 +52,9 @@ const API_ACTIONS = [
   'importDeleteSource', 'importRun', 'importRunAll', 'syncFolders',
   // nhà thầu & gói thầu
   'ntList', 'ntSave', 'ntSetStatus',
-  'gtOverview', 'gtSuggest', 'gtAssign', 'gtSmartMatch', 'gtSmartApply'
+  'gtOverview', 'gtSuggest', 'gtAssign', 'gtSmartMatch', 'gtSmartApply',
+  // đồng bộ gói thầu từ bảng Quản lý dự án
+  'pkgSyncGet', 'pkgSyncPreview', 'pkgSyncSave', 'pkgSyncRun'
 ];
 
 /* ====================== HTML boot ====================== */
