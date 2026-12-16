@@ -44,7 +44,20 @@ function checkTrustedCA(issuerName) {
   return trustedKeywords.some(kw => normalized.includes(kw));
 }
 
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Max-Age': '86400'
+};
+export async function OPTIONS() { return new Response(null, { status: 204, headers: CORS }); }
 export async function POST(request) {
+  const res = await handlePost(request);
+  Object.entries(CORS).forEach(([k, v]) => res.headers.set(k, v));
+  return res;
+}
+
+async function handlePost(request) {
   try {
     const formData = await request.formData();
     const file = formData.get('file');

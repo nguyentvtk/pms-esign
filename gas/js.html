@@ -1,0 +1,646 @@
+<script>
+/* ============================ PMS eSign — Frontend (Liquid Glass) ============================
+   Một mã nguồn, hai nơi chạy — giao diện và hành vi giống hệt nhau:
+   1) Trong Google Apps Script (google.script.run): API_URL để trống.
+   2) Trên Vercel: tools/build-static.js đặt API_URL = địa chỉ Web App /exec và VERIFY_URL = '/api/verify-file'. */
+const API_URL = '';   // địa chỉ Web App (…/exec); rỗng = chạy trong Apps Script
+const VERIFY_URL = 'https://pms-esign.vercel.app/api/verify-file';   // xác thực mật mã học khi chọn tệp (cả hai nơi dùng chung)
+
+const S = { token:null, profile:null, tab:'upload', proj:null, projQ:'', projF:'all', projOpen:{}, nt:null, ntQ:'', ntF:'all', src:null, uploadPick:{} };
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+const ico = (n, c) => '<svg class="svg ' + (c || '') + '"><use href="#i-' + n + '"/></svg>';
+const noDiac = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase();
+const normKey = s => noDiac(s).replace(/[^a-z0-9]/g, '');
+const store = { get(k){ try { return sessionStorage.getItem(k); } catch (e) { return null; } }, set(k, v){ try { sessionStorage.setItem(k, v); } catch (e) {} }, del(k){ try { sessionStorage.removeItem(k); } catch (e) {} } };
+
+/* ---------- Kết nối máy chủ ---------- */
+function api(action, ...args){
+  return new Promise((resolve, reject) => {
+    if (!API_URL && window.google && google.script && google.script.run) {
+      google.script.run.withSuccessHandler(resolve)
+        .withFailureHandler(e => reject(new Error((e && e.message) ? e.message.replace(/^Exception:\s*/, '') : String(e))))[action](...args);
+    } else {
+      fetch(API_URL, { method:'POST', body:new URLSearchParams({ payload:JSON.stringify({ action, args }) }) })
+        .then(r => r.json()).then(j => j.ok ? resolve(j.data) : reject(new Error(j.message || 'Lỗi máy chủ'))).catch(reject);
+    }
+  });
+}
+let busyN = 0;
+function busy(on, text){
+  busyN = Math.max(0, busyN + (on ? 1 : -1));
+  $('#busy').classList.toggle('on', busyN > 0);
+  if (text) $('#busyText').textContent = text;
+}
+/** Gọi máy chủ kèm màn chờ + xử lý hết phiên */
+async function call(action, args, label){
+  busy(true, label || 'Đang xử lý…');
+  try { return await api(action, ...(args || [])); }
+  catch (e) { if (/hết hạn/.test(e.message)) { toast('Phiên đăng nhập đã hết hạn.', 'bad'); logout(true); } throw e; }
+  finally { busy(false); }
+}
+function toast(msg, type){
+  const el = document.createElement('div');
+  el.className = 'toast glass';
+  el.innerHTML = '<span style="color:' + (type === 'bad' ? 'var(--bad)' : type === 'warn' ? 'var(--warn)' : 'var(--good)') + '">' + ico(type === 'bad' ? 'x' : 'check', 'sm') + '</span><span>' + esc(msg) + '</span>';
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.transition = 'all .4s'; el.style.opacity = 0; el.style.transform = 'translateY(-14px)'; setTimeout(() => el.remove(), 400); }, type === 'bad' ? 5200 : 3000);
+}
+const fail = e => toast(e.message || String(e), 'bad');
+
+/* ---------- Chủ đề sáng / tối ---------- */
+function applyTheme(t){ if (t) document.documentElement.setAttribute('data-theme', t); else document.documentElement.removeAttribute('data-theme'); }
+function toggleTheme(){
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark' || (!document.documentElement.getAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  const t = dark ? 'light' : 'dark'; applyTheme(t); store.set('theme', t); renderTop();
+}
+const isDark = () => document.documentElement.getAttribute('data-theme') === 'dark' || (!document.documentElement.getAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+
+/* ---------- Hộp thoại (sheet) ---------- */
+function openSheet(html, wide){
+  closeSheet();
+  const sc = document.createElement('div');
+  sc.className = 'scrim'; sc.id = 'scrim';
+  sc.innerHTML = '<div class="sheet glass' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true"><div class="grab"></div>' + html + '</div>';
+  sc.addEventListener('mousedown', e => { if (e.target === sc) closeSheet(); });
+  document.body.appendChild(sc);
+  return sc.firstChild;
+}
+function closeSheet(){ const s = $('#scrim'); if (s) s.remove(); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+
+/* ============================== ĐĂNG NHẬP ============================== */
+function renderLogin(){
+  $('#root').innerHTML =
+    '<div class="login-wrap"><div class="login glass view">'
+    + '<div class="logo">' + ico('shield', 'lg') + '</div>'
+    + '<h1>PMS eSign</h1><p>Cổng nộp hồ sơ ký số trực tuyến</p>'
+    + '<div class="grid">'
+    + '<div><label class="lbl">Email đã đăng ký</label><input id="email" class="field" type="email" autocomplete="username" placeholder="ten@congty.vn"></div>'
+    + '<div><label class="lbl">Mã PIN</label><input id="pin" class="field" type="password" autocomplete="current-password" placeholder="••••"></div>'
+    + '<button class="btn primary block" data-act="login">' + ico('key', 'sm') + ' Đăng nhập</button>'
+    + '<div id="authMsg" class="hint" style="text-align:center;color:var(--bad)"></div>'
+    + '</div></div></div>'
+    + '<div class="foot">© 2026 Nguyễn Ngọc Nguyên</div>';
+  $('#pin').addEventListener('keydown', e => { if (e.key === 'Enter') H.login(); });
+  $('#email').addEventListener('keydown', e => { if (e.key === 'Enter') $('#pin').focus(); });
+}
+function logout(silent){
+  S.token = null; S.profile = null; S.proj = S.nt = S.src = null; store.del('tok'); store.del('prof'); closeSheet();
+  renderLogin();
+  if (!silent) toast('Đã đăng xuất');
+}
+
+/* ============================== KHUNG ỨNG DỤNG ============================== */
+function tabsFor(){
+  const t = [{ id:'upload', ic:'upload', t:'Nộp hồ sơ' }];
+  if (S.profile && S.profile.isAdmin) t.push({ id:'projects', ic:'folder', t:'Dự án' }, { id:'contractors', ic:'building', t:'Nhà thầu' }, { id:'import', ic:'db', t:'Nhập liệu' });
+  t.push({ id:'account', ic:'user', t:'Tài khoản' });
+  return t;
+}
+function renderShell(){
+  $('#root').innerHTML =
+    '<div class="shell">'
+    + '<header class="topbar glass" id="top"></header>'
+    + '<main id="view"></main>'
+    + '<div class="foot">© 2026 Nguyễn Ngọc Nguyên · PMS eSign</div></div>'
+    + '<nav class="tabbar glass" id="tabs"></nav>';
+  renderTop(); renderTabs(); go(S.tab);
+}
+function renderTop(){
+  const el = $('#top'); if (!el) return;
+  el.innerHTML =
+    '<div class="brand"><div class="logo">' + ico('shield') + '</div><div>PMS eSign<small>Nộp hồ sơ ký số</small></div></div><div class="spacer"></div>'
+    + '<span class="chip glass flat user"><i class="dot"></i>' + esc(S.profile.email) + '</span>'
+    + '<button class="icon-btn glass flat" data-act="theme" title="Giao diện sáng/tối" aria-label="Đổi giao diện">' + ico(isDark() ? 'sun' : 'moon') + '</button>';
+}
+function renderTabs(){
+  const el = $('#tabs'); if (!el) return;
+  el.innerHTML = '<i class="tab-lens" id="lens"></i>' + tabsFor().map(t =>
+    '<button class="tab' + (S.tab === t.id ? ' on' : '') + '" data-act="tab" data-id="' + t.id + '">' + ico(t.ic) + '<span>' + t.t + '</span></button>').join('');
+  moveLens();
+}
+function moveLens(){
+  const on = $('.tab.on'), lens = $('#lens'); if (!on || !lens) return;
+  const vertical = matchMedia('(min-width:980px)').matches;
+  if (vertical) { Object.assign(lens.style, { top:'0', bottom:'auto', left:'6px', right:'6px', width:'auto', height:on.offsetHeight + 'px', transform:'translateY(' + on.offsetTop + 'px)' }); }
+  else { Object.assign(lens.style, { top:'6px', bottom:'6px', left:'0', right:'auto', height:'', width:on.offsetWidth + 'px', transform:'translateX(' + on.offsetLeft + 'px)' }); }
+}
+addEventListener('resize', () => moveLens());
+function go(tab){
+  S.tab = tab; renderTabs(); closeSheet();
+  const v = $('#view'); v.innerHTML = '<div class="view" id="vw"></div>';
+  ({ upload:viewUpload, projects:viewProjects, contractors:viewContractors, import:viewImport, account:viewAccount }[tab] || viewUpload)();
+  scrollTo({ top:0, behavior:'smooth' });
+}
+const head = (t, s) => '<h1 class="large">' + t + '</h1><p class="sub">' + s + '</p>';
+
+/* ============================== NỘP HỒ SƠ ============================== */
+const RX = { TYPE_SIG:/\/Type\s*\/Sig\b/, BYTERANGE:/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/, CONTENTS:/\/Contents\s*<([0-9A-Fa-f\s]+)>/m };
+async function sniffPdfSignatureStrict(file){
+  const buf = await file.slice(0, Math.min(file.size, 6 * 1024 * 1024)).arrayBuffer();
+  const bytes = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  const isPdf = s.startsWith('%PDF'), hasSig = RX.TYPE_SIG.test(s), br = RX.BYTERANGE.exec(s), ct = RX.CONTENTS.exec(s);
+  const len = ct ? (ct[1] || '').replace(/\s+/g, '').length : 0;
+  let reason = '';
+  if (!isPdf) reason = 'Tệp không phải PDF hợp lệ.'; else if (!hasSig) reason = 'PDF không có trường chữ ký (/Type /Sig).';
+  else if (!br) reason = 'Không tìm thấy ByteRange hợp lệ.'; else if (!ct) reason = 'Không tìm thấy Contents (dữ liệu chữ ký).'; else if (len < 512) reason = 'Dữ liệu chữ ký quá ngắn.';
+  return { ok:isPdf && hasSig && !!br && !!ct && len >= 512, reason };
+}
+
+function viewUpload(){
+  $('#vw').innerHTML = head('Nộp hồ sơ', 'Chọn dự án, gói thầu rồi tải lên tệp PDF đã ký số.')
+    + '<div class="glass card">'
+    + '<div class="grid g2">'
+    + '<div><label class="lbl">DỰ ÁN</label><select id="project" class="field" data-in="loadPackages"><option value="">Đang tải…</option></select></div>'
+    + '<div><label class="lbl">GÓI THẦU</label><select id="pkg" class="field" data-in="pkgPick"><option value="">— Chọn gói thầu —</option></select></div></div>'
+    + '<div class="hint" id="folderHint"></div>'
+    + '<div style="height:16px"></div>'
+    + '<label class="drop" id="drop" for="signedFile">' + ico('file', 'lg') + '<b id="dropName">Chọn hoặc kéo thả tệp PDF đã ký số</b><span class="hint">Chữ ký số USB Token / chứng thư số hợp lệ</span></label>'
+    + '<input type="file" id="signedFile" accept="application/pdf,.pdf" hidden>'
+    + '<div id="fileAlert"></div>'
+    + '<div style="height:14px"></div><button class="btn good block" id="btnSave" data-act="upload" disabled>' + ico('upload', 'sm') + ' Nộp hồ sơ</button>'
+    + '<div id="uploadAlert"></div></div>';
+  const fi = $('#signedFile'), dz = $('#drop');
+  fi.addEventListener('change', validateFile);
+  ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
+  dz.addEventListener('drop', e => { if (e.dataTransfer.files.length) { fi.files = e.dataTransfer.files; validateFile(); } });
+  loadProjects();
+}
+async function loadProjects(){
+  try {
+    const list = await api('listProjects', S.token);
+    S.uploadPick.projects = list;
+    $('#project').innerHTML = '<option value="">— Chọn dự án —</option>' + list.map(p => '<option value="' + esc(p.id) + '">' + esc(p.id + ' · ' + p.name) + '</option>').join('');
+    if (!list.length) $('#project').innerHTML = '<option value="">Chưa có dự án được cấp quyền</option>';
+  } catch (e) { if (/hết hạn/.test(e.message)) return logout(true); $('#project').innerHTML = '<option value="">⚠ ' + esc(e.message) + '</option>'; }
+}
+async function loadPackages(){
+  const pid = $('#project').value, sel = $('#pkg');
+  const p = (S.uploadPick.projects || []).find(x => x.id === pid);
+  $('#folderHint').innerHTML = p ? ico('folder', 'sm') + ' Thư mục lưu trên Drive: <b>' + esc(p.folder) + '</b>' : '';
+  if (!pid) { sel.innerHTML = '<option value="">— Chọn gói thầu —</option>'; return; }
+  sel.innerHTML = '<option value="">Đang tải…</option>';
+  try {
+    const list = await api('listPackages', S.token, pid);
+    sel.innerHTML = '<option value="">— Chọn gói thầu —</option>' + list.map(g => '<option value="' + esc(g.id) + '">' + esc(g.name || g.id) + '</option>').join('');
+  } catch (e) { sel.innerHTML = '<option value="">⚠ ' + esc(e.message) + '</option>'; }
+  validateFile();
+}
+const alertBox = (type, html) => '<div class="alert ' + type + '">' + html + '</div>';
+async function verifyOnServer(f){
+  const fd = new FormData(); fd.append('file', f);
+  const r = await fetch(VERIFY_URL, { method:'POST', body:fd });
+  let j = null; try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j) throw new Error((j && j.message) || ('HTTP ' + r.status));
+  return j;
+}
+async function validateFile(){
+  const f = $('#signedFile') && $('#signedFile').files[0], btn = $('#btnSave'), box = $('#fileAlert');
+  if (!btn) return; btn.disabled = true; $('#uploadAlert').innerHTML = '';
+  $('#dropName').textContent = f ? f.name : 'Chọn hoặc kéo thả tệp PDF đã ký số';
+  if (!f) { box.innerHTML = ''; return; }
+  if (!/\.pdf$/i.test(f.name)) { box.innerHTML = alertBox('warn', 'Chỉ tiếp nhận tệp <b>.pdf</b> đã ký số.'); return; }
+  box.innerHTML = alertBox('info', 'Đang xác thực chữ ký số bằng mật mã học…');
+  const ready = $('#project').value && $('#pkg').value;
+  try {
+    const r = await sniffPdfSignatureStrict(f);
+    if (!r.ok) { box.innerHTML = alertBox('bad', 'PDF chưa đạt yêu cầu chữ ký số: ' + esc(r.reason)); return; }
+    let note = '';
+    try {
+      const v = await verifyOnServer(f);
+      if (!v.hasSignature) { box.innerHTML = alertBox('bad', 'PDF chưa đạt yêu cầu: ' + esc(v.message || 'Tài liệu chưa được thực hiện ký số.')); return; }
+      if (!v.isValid) { box.innerHTML = alertBox('bad', '<div><b>PDF có chữ ký số KHÔNG hợp lệ:</b><div style="white-space:pre-line">' + esc(v.message || 'Lỗi xác thực.') + '</div></div>'); return; }
+      const who = (v.signatures || []).filter(s => s.isValid).map(s => '<b>' + esc(s.signerName) + '</b> (CA: ' + esc(s.issuer) + ')').join(', ');
+      note = who ? '<div class="hint" style="margin:4px 0 0">Người ký: ' + who + '</div>' : '';
+    } catch (e) {
+      note = '<div class="hint" style="margin:4px 0 0">Chưa kiểm tra được trên máy chủ (' + esc(e.message) + ') — hệ thống sẽ kiểm tra lại khi nộp.</div>';
+    }
+    box.innerHTML = alertBox('good', '<div>' + ico('check', 'sm') + ' PDF có chữ ký số hợp lệ — sẵn sàng nộp.' + note + '</div>');
+    btn.disabled = !ready;
+    if (btn.disabled) box.innerHTML += alertBox('warn', 'Hãy chọn dự án và gói thầu.');
+  } catch (e) { box.innerHTML = alertBox('warn', 'Không thể kiểm tra tệp. Vui lòng thử lại.'); }
+}
+function doUpload(){
+  const f = $('#signedFile').files[0], maDA = $('#project').value, maGT = $('#pkg').value;
+  if (!f || !maDA || !maGT) return;
+  busy(true, 'Đang kiểm tra pháp lý và tải lên…');
+  const rd = new FileReader();
+  rd.onload = () => {
+    const payload = { name:f.name, dataBase64:rd.result.split(',')[1], mimeType:f.type || 'application/pdf' };
+    api('saveSignedOnly', S.token, maDA, maGT, payload).then(res => {
+      busy(false);
+      if (res && res.dedup) { $('#uploadAlert').innerHTML = alertBox('warn', 'Bỏ qua bản sao trùng trong 15 giây (tệp đã được xử lý).'); return; }
+      const mailOk = res.emailStatus && res.emailStatus.indexOf('Đã gửi') === 0;
+      $('#uploadAlert').innerHTML = alertBox('good', '<div><b>Nộp thành công!</b><br>📄 ' + esc(res.name) + (res.folder ? '<br>📁 ' + esc(res.folder) : '')
+        + '<br>' + (mailOk ? '✅' : '⚠️') + ' ' + esc(res.emailStatus || '') + '<br><a href="' + esc(res.url) + '" target="_blank" style="color:var(--tint);font-weight:700">Xem tệp trên Drive</a></div>');
+      $('#signedFile').value = ''; $('#btnSave').disabled = true; $('#dropName').textContent = 'Chọn hoặc kéo thả tệp PDF đã ký số'; $('#fileAlert').innerHTML = '';
+      toast('Đã nộp hồ sơ');
+    }).catch(e => { busy(false); $('#uploadAlert').innerHTML = alertBox('bad', esc(e.message)); if (/hết hạn/.test(e.message)) logout(true); });
+  };
+  rd.onerror = () => { busy(false); toast('Không đọc được tệp.', 'bad'); };
+  rd.readAsDataURL(f);
+}
+
+/* ============================== DỰ ÁN & GÓI THẦU (Admin) ============================== */
+async function viewProjects(){
+  $('#vw').innerHTML = head('Dự án & Gói thầu', 'Nhà thầu tương ứng với từng gói thầu, số tài liệu đã nộp và thư mục lưu trữ.')
+    + '<div id="pstats"><div class="skel"></div></div><div id="pbar"></div><div class="list" id="plist"><div class="skel"></div><div class="skel"></div></div>';
+  try { S.proj = await call('gtOverview', [S.token], 'Đang tải dữ liệu…'); } catch (e) { $('#plist').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return; }
+  drawProjects();
+}
+function drawProjects(){
+  const d = S.proj, st = d.stats;
+  $('#pstats').innerHTML = '<div class="stats">'
+    + stat(st.projects, 'Dự án') + stat(st.packages, 'Gói thầu') + stat(st.files, 'Tài liệu đã nộp')
+    + stat(st.noContractor, 'Chưa có nhà thầu', st.noContractor ? 'warn' : '') + stat(st.noEmail, 'Chưa có email', st.noEmail ? 'warn' : '') + stat(st.unlinked, 'Chưa khớp danh bạ', st.unlinked ? 'bad' : '') + '</div>'
+    + (d.ntError ? alertBox('warn', 'Không đọc được danh bạ nhà thầu: ' + esc(d.ntError)) : '');
+  $('#pbar').innerHTML = '<div class="row" style="margin:16px 0 14px">'
+    + '<label class="search glass inset">' + ico('search', 'sm') + '<input id="pq" placeholder="Tìm mã dự án, tên dự án, gói thầu, nhà thầu…" value="' + esc(S.projQ) + '" data-in="projQ"></label>'
+    + '<div class="seg glass inset" id="pf">' + [['all', 'Tất cả'], ['nont', 'Thiếu nhà thầu'], ['noem', 'Thiếu email'], ['unl', 'Chưa khớp']].map(x => '<button data-act="projF" data-v="' + x[0] + '" class="' + (S.projF === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>'
+    + '<button class="btn primary" data-act="smart">' + ico('spark', 'sm') + ' Ghép thông minh</button></div>';
+  drawProjList();
+}
+const stat = (n, l, c) => '<div class="stat glass flat ' + (c || '') + '"><b>' + n + '</b><span>' + l + '</span></div>';
+function drawProjList(){
+  const q = noDiac(S.projQ.trim()), f = S.projF;
+  const pass = g => f === 'all' || (f === 'nont' && !g.tenNhaThau) || (f === 'noem' && !g.email) || (f === 'unl' && g.tenNhaThau && !g.linked);
+  let html = '', n = 0;
+  S.proj.projects.forEach((p, pi) => {
+    const hitP = !q || noDiac(p.maDA + ' ' + p.tenDA).indexOf(q) >= 0;
+    const pk = p.packages.filter(g => pass(g) && (hitP || noDiac(g.maGT + ' ' + g.tenGT + ' ' + g.tenNhaThau).indexOf(q) >= 0));
+    if (!pk.length && (f !== 'all' || (!hitP))) return;
+    n++;
+    const open = S.projOpen[p.maDA] || (q && pk.length && !hitP);
+    const miss = p.packages.filter(g => !g.tenNhaThau).length;
+    html += '<div class="acc glass flat' + (open ? ' open' : '') + '">'
+      + '<div class="acc-h" data-act="accToggle" data-id="' + esc(p.maDA) + '"><div class="avatar">' + esc(p.maDA.slice(-3)) + '</div>'
+      + '<div class="grow"><div class="t" style="font-weight:700">' + esc(p.tenDA || '(chưa có tên)') + '</div>'
+      + '<div class="m"><span class="code" style="font-family:ui-monospace,Menlo,Consolas,monospace">' + ico('folder', 'sm') + ' ' + esc(p.folder) + '</span></div>'
+      + '<div class="pills"><span class="pill tint">' + p.packages.length + ' gói thầu</span><span class="pill">' + p.files + ' tài liệu</span>'
+      + (miss ? '<span class="pill warn">' + miss + ' chưa có nhà thầu</span>' : (p.packages.length ? '<span class="pill good">Đủ nhà thầu</span>' : '')) + '</div></div>'
+      + '<span class="chev">' + ico('chev') + '</span></div>'
+      + '<div class="acc-b">' + (pk.length ? pk.map(g => pkgRow(pi, p.packages.indexOf(g), g)).join('') : '<div class="empty">Chưa có gói thầu. Nhập từ tab “Nhập liệu”.</div>') + '</div></div>';
+  });
+  $('#plist').innerHTML = html || '<div class="empty glass flat" style="border-radius:var(--r-lg)">Không có dự án phù hợp.</div>';
+}
+function pkgRow(pi, gi, g){
+  return '<div class="pkg" data-act="assign" data-p="' + pi + '" data-g="' + gi + '">'
+    + '<span class="pill tint" style="min-width:52px;justify-content:center">' + esc(g.type) + '</span>'
+    + '<div class="grow"><div style="font-weight:650;font-size:14.5px">' + esc(g.tenGT) + '</div>'
+    + '<div class="m" style="font-size:13px;color:var(--text-2)">' + (g.tenNhaThau ? esc(g.tenNhaThau) : '<span style="color:var(--warn);font-weight:650">Chưa có nhà thầu</span>') + '</div>'
+    + '<div class="pills">' + (g.tenNhaThau && !g.linked ? '<span class="pill bad">Chưa khớp danh bạ</span>' : '')
+    + (g.email ? '<span class="pill">' + ico('link', 'sm') + esc(g.email) + '</span>' : '<span class="pill warn">Thiếu email</span>')
+    + (g.files ? '<span class="pill good">' + g.files + ' tài liệu</span>' : '') + '</div></div>'
+    + '<span style="color:var(--text-3)">' + ico('edit', 'sm') + '</span></div>';
+}
+
+/* ---- gán nhà thầu cho gói thầu ---- */
+let AS = null;
+function openAssign(pi, gi){
+  const p = S.proj.projects[pi], g = p.packages[gi];
+  AS = { p, g, pick:null, timer:null };
+  const sh = openSheet(
+    '<div class="head"><div class="grow"><h2>Gán nhà thầu</h2><div class="hint" style="margin:0">' + esc(p.maDA + ' · ' + p.tenDA) + '</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="glass inset" style="padding:12px 16px;border-radius:var(--r-md);margin-bottom:14px"><div style="font-weight:700">' + esc(g.tenGT) + '</div><div class="hint" style="margin:2px 0 0">Mã gói: ' + esc(g.maGT) + ' · Loại: ' + esc(g.type) + '</div>'
+    + '<div class="hint" style="margin:6px 0 0">Hiện tại: <b>' + (g.tenNhaThau ? esc(g.tenNhaThau) : 'chưa có') + '</b></div></div>'
+    + '<label class="search glass inset" style="margin-bottom:12px">' + ico('search', 'sm') + '<input id="asq" placeholder="Tìm nhà thầu trong danh bạ (tên hoặc MSDN)…" data-in="asQ"></label>'
+    + '<div class="list" id="aslist" style="max-height:34vh;overflow:auto"></div>'
+    + '<div style="height:12px"></div><label class="lbl">EMAIL NHẬN QUYỀN NỘP HỒ SƠ (nhiều email cách nhau dấu ,)</label>'
+    + '<input id="asem" class="field" value="' + esc(g.email) + '" placeholder="email@nhathau.vn">'
+    + '<label class="row" style="margin:10px 4px 0;gap:10px;font-size:13.5px"><input type="checkbox" class="check" id="assave" checked> Lưu email này vào danh bạ nếu nhà thầu chưa có email</label>'
+    + '<div class="row" style="margin-top:18px;justify-content:space-between"><button class="btn danger sm" data-act="unassign"' + (g.tenNhaThau ? '' : ' disabled') + '>Gỡ nhà thầu</button>'
+    + '<button class="btn primary" id="asok" data-act="assignSave" disabled>' + ico('check', 'sm') + ' Gán nhà thầu</button></div>');
+  asSearch('');
+}
+async function asSearch(q){
+  const box = $('#aslist'); if (!box || !AS) return;
+  try {
+    const r = await api('gtSuggest', S.token, AS.p.maDA, AS.g.maGT, q);
+    AS.list = r;
+    box.innerHTML = r.length ? r.map((o, i) => '<div class="item glass flat" data-act="asPick" data-i="' + i + '" style="padding:10px 14px">'
+      + '<div class="avatar ' + (o.jv ? 'alt' : '') + '" style="width:36px;height:36px;border-radius:12px;font-size:13px">' + esc((o.ten.replace(/^(LD|Công ty|Cty)\s+/i, '')[0] || '?').toUpperCase()) + '</div>'
+      + '<div class="grow"><div class="t" style="font-size:14.5px">' + esc(o.ten) + '</div><div class="m">' + esc([o.msdn, o.email].filter(Boolean).join(' · ') || 'Chưa có email')
+      + (o.why ? ' <span class="pill good" style="margin-left:4px">' + ico('spark', 'sm') + esc(o.why) + '</span>' : '') + '</div></div></div>').join('')
+      : '<div class="empty">Không có nhà thầu phù hợp.</div>';
+  } catch (e) { box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+}
+
+/* ---- ghép thông minh ---- */
+let SM = null;
+async function openSmart(){
+  try { SM = await call('gtSmartMatch', [S.token], 'Đang phân tích và đối chiếu…'); } catch (e) { return fail(e); }
+  const L = SM.links, sum = SM.summary;
+  openSheet(
+    '<div class="head"><div class="grow"><h2>' + ico('spark') + ' Ghép thông minh</h2><div class="hint" style="margin:0">Đối chiếu tên nhà thầu ở các gói thầu với danh bạ (' + sum.ntCount + ' nhà thầu)</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="pills" style="margin:0 0 12px"><span class="pill good">' + sum.consistent + ' gói đã khớp</span><span class="pill tint">' + L.length + ' đề xuất</span>'
+    + (SM.unmatched.length ? '<span class="pill bad">' + SM.unmatched.length + ' tên chưa có trong danh bạ</span>' : '')
+    + (sum.noContractor ? '<span class="pill warn">' + sum.noContractor + ' gói chưa có nhà thầu</span>' : '') + (sum.duplicatesInDirectory ? '<span class="pill warn">' + sum.duplicatesInDirectory + ' dòng trùng tên trong danh bạ</span>' : '') + '</div>'
+    + (L.length ? '<h3 class="sec" style="margin-top:8px">Liên kết gói thầu với danh bạ</h3><div class="list" id="smlinks" style="max-height:36vh;overflow:auto">'
+      + L.map((l, i) => '<label class="item glass flat" style="padding:10px 14px;cursor:pointer"><input type="checkbox" class="check" data-sm="link" data-i="' + i + '"' + (l.level === 'cao' ? ' checked' : '') + '>'
+        + '<div class="grow"><div class="m" style="margin:0">' + esc(l.maDA + ' · ' + l.tenGT) + '</div><div class="t" style="font-size:14px">' + (l.same ? '' : esc(l.current.ten) + ' → ') + esc(l.ntTen) + '</div>'
+        + '<div class="pills"><span class="pill ' + (l.level === 'cao' ? 'good' : 'warn') + '">' + (l.same ? 'Bổ sung MSDN' : 'Độ tin cậy ' + l.level + ' · ' + Math.round(l.score * 100) + '%') + '</span>'
+        + (l.setEmail ? '<span class="pill tint">Điền email: ' + esc(l.setEmail) + '</span>' : '') + (l.conflict ? '<span class="pill bad">Email khác danh bạ — giữ email hiện tại</span>' : '') + '</div></div></label>').join('') + '</div>'
+      : '<div class="empty">Không có đề xuất liên kết mới.</div>')
+    + (SM.dirEmails.length ? '<h3 class="sec">Bổ sung email vào danh bạ (lấy từ các gói thầu)</h3><div class="list">' + SM.dirEmails.map((d, i) =>
+      '<label class="item glass flat" style="padding:10px 14px;cursor:pointer"><input type="checkbox" class="check" data-sm="mail" data-i="' + i + '" checked><div class="grow"><div class="t" style="font-size:14px">' + esc(d.ten) + '</div><div class="m">' + esc(d.email) + '</div></div></label>').join('') + '</div>' : '')
+    + (SM.unmatched.length ? '<h3 class="sec">Chưa có trong danh bạ</h3><div class="list">' + SM.unmatched.map((u, i) =>
+      '<div class="item glass flat" style="padding:10px 14px;cursor:default"><div class="grow"><div class="t" style="font-size:14px">' + esc(u.ten) + '</div><div class="m">' + u.packages + ' gói thầu</div></div><button class="btn sm" data-act="smAdd" data-i="' + i + '">' + ico('plus', 'sm') + ' Thêm vào danh bạ</button></div>').join('') + '</div>' : '')
+    + '<div class="row" style="margin-top:20px;justify-content:flex-end"><button class="btn" data-act="closeSheet">Đóng</button><button class="btn primary" data-act="smApply"' + (L.length || SM.dirEmails.length ? '' : ' disabled') + '>' + ico('check', 'sm') + ' Áp dụng mục đã chọn</button></div>', true);
+}
+
+/* ============================== NHÀ THẦU (Admin) ============================== */
+async function viewContractors(){
+  $('#vw').innerHTML = head('Nhà thầu', 'Danh bạ doanh nghiệp (bảng “TT Doanh nghiệp”) — thêm, sửa, tạm ngừng.')
+    + '<div id="ntbar"></div><div class="list" id="ntlist"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>';
+  try { S.nt = await call('ntList', [S.token], 'Đang tải danh bạ…'); } catch (e) { $('#ntlist').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return; }
+  $('#ntbar').innerHTML = '<div class="row" style="margin-bottom:14px">'
+    + '<label class="search glass inset">' + ico('search', 'sm') + '<input placeholder="Tìm tên, MSDN, người đại diện, email…" data-in="ntQ" value="' + esc(S.ntQ) + '"></label>'
+    + '<div class="seg glass inset">' + [['all', 'Tất cả'], ['on', 'Hoạt động'], ['off', 'Ngừng'], ['jv', 'Liên danh'], ['noem', 'Thiếu email']].map(x => '<button data-act="ntF" data-v="' + x[0] + '" class="' + (S.ntF === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>'
+    + '<button class="btn primary" data-act="ntNew">' + ico('plus', 'sm') + ' Thêm nhà thầu</button></div>'
+    + (S.nt.duplicates ? alertBox('warn', S.nt.duplicates + ' dòng trùng tên trong bảng danh bạ đã được gộp khi hiển thị.') : '');
+  drawNt();
+}
+function drawNt(){
+  const q = noDiac(S.ntQ.trim()), f = S.ntF;
+  const items = S.nt.items.map((o, i) => ({ o, i })).filter(({ o }) =>
+    (!q || noDiac([o.ten, o.msdn, o.daiDien, o.email, o.diaChi].join(' ')).indexOf(q) >= 0) &&
+    (f === 'all' || (f === 'on' && o.active) || (f === 'off' && !o.active) || (f === 'jv' && o.jv) || (f === 'noem' && !o.email)));
+  $('#ntlist').innerHTML = items.length ? items.slice(0, 200).map(({ o, i }) =>
+    '<div class="item glass flat" data-act="ntEdit" data-i="' + i + '"><div class="avatar ' + (o.jv ? 'alt' : o.active ? '' : 'grn') + '" style="' + (o.active ? '' : 'filter:grayscale(1);opacity:.6') + '">' + esc((o.ten.replace(/^(LD|Công ty|Cty|Tổng Công ty)\s+/i, '')[0] || '?').toUpperCase()) + '</div>'
+    + '<div class="grow"><div class="t">' + esc(o.ten) + '</div><div class="m">' + esc([o.msdn && 'MSDN ' + o.msdn, o.daiDien].filter(Boolean).join(' · ') || 'Chưa có thông tin') + '</div>'
+    + '<div class="pills">' + (o.jv ? '<span class="pill warn">Liên danh</span>' : '') + (o.active ? '' : '<span class="pill bad">Ngừng hoạt động</span>')
+    + (o.email ? '<span class="pill">' + esc(o.email) + '</span>' : '<span class="pill warn">Thiếu email</span>') + (o.packages ? '<span class="pill tint">' + o.packages + ' gói thầu</span>' : '') + '</div></div>'
+    + '<span style="color:var(--text-3)">' + ico('chev', 'sm') + '</span></div>').join('') + (items.length > 200 ? '<div class="empty">Hiển thị 200 kết quả đầu — hãy thu hẹp bằng ô tìm kiếm.</div>' : '')
+    : '<div class="empty glass flat" style="border-radius:var(--r-lg)">Không có nhà thầu phù hợp.</div>';
+}
+function openNtForm(o){
+  o = o || {};
+  const fld = (id, l, v, ph, extra) => '<div><label class="lbl">' + l + '</label><input id="nt_' + id + '" class="field" value="' + esc(v || '') + '" placeholder="' + (ph || '') + '" ' + (extra || '') + '></div>';
+  openSheet(
+    '<div class="head"><div class="grow"><h2>' + (o.row ? 'Sửa nhà thầu' : 'Thêm nhà thầu') + '</h2>' + (o.packages ? '<div class="hint" style="margin:0">Đang tham gia ' + o.packages + ' gói thầu</div>' : '') + '</div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<input type="hidden" id="nt_row" value="' + esc(o.row || '') + '">'
+    + '<div class="grid">' + fld('ten', 'TÊN DOANH NGHIỆP *', o.ten, 'Công ty TNHH …')
+    + '<div class="grid g2">' + fld('msdn', 'MÃ SỐ DOANH NGHIỆP (MSDN)', o.msdn, '0312345678') + fld('daiDien', 'NGƯỜI ĐẠI DIỆN', o.daiDien) + '</div>'
+    + fld('diaChi', 'ĐỊA CHỈ', o.diaChi)
+    + '<div class="grid g2">' + fld('sdt', 'ĐIỆN THOẠI', o.sdt, '0276 …') + fld('email', 'EMAIL (nhiều email cách nhau dấu ,)', o.email, 'email@nhathau.vn') + '</div>'
+    + fld('stk', 'SỐ TÀI KHOẢN NGÂN HÀNG', o.stk)
+    + '<div class="row" style="justify-content:space-between;padding:4px 6px"><div><b>Đang hoạt động</b><div class="hint" style="margin:0">Tắt để ẩn khỏi gợi ý gán thầu</div></div><button class="switch ' + (o.active === false ? '' : 'on') + '" id="nt_status" data-act="swToggle" aria-label="Trạng thái"></button></div></div>'
+    + '<div class="row" style="margin-top:18px;justify-content:flex-end"><button class="btn" data-act="closeSheet">Hủy</button><button class="btn primary" data-act="ntSave">' + ico('check', 'sm') + ' Lưu</button></div>');
+}
+
+/* ============================== NHẬP LIỆU (Admin) ============================== */
+async function viewImport(){
+  $('#vw').innerHTML = head('Nhập liệu dự án', 'Khai báo nguồn (Google Sheets hoặc Excel) và vùng/ô cần lấy. Khi nguồn có dữ liệu mới, chỉ cần bấm Cập nhật.')
+    + '<div class="row" style="margin-bottom:14px"><button class="btn primary" data-act="srcNew">' + ico('plus', 'sm') + ' Thêm nguồn dữ liệu</button><button class="btn" data-act="srcRunAll">' + ico('refresh', 'sm') + ' Cập nhật tất cả</button>'
+    + '<button class="btn" data-act="syncFolders">' + ico('folder', 'sm') + ' Chuẩn hóa thư mục Drive</button></div>'
+    + '<div class="list" id="srclist"><div class="skel"></div></div>';
+  try { S.src = await call('importListSources', [S.token]); } catch (e) { $('#srclist').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return; }
+  drawSrc();
+}
+function drawSrc(){
+  const L = S.src.sources;
+  $('#srclist').innerHTML = L.length ? L.map((s, i) => {
+    let r = null; try { r = JSON.parse(s.ketQua || 'null'); } catch (e) {}
+    const ok = s.trangThai === 'OK';
+    return '<div class="glass flat card" style="border-radius:var(--r-lg)"><div class="row" style="flex-wrap:nowrap;align-items:flex-start">'
+      + '<div class="avatar ' + (s.loai === 'xlsx' ? 'grn' : '') + '">' + ico(s.loai === 'xlsx' ? 'file' : 'db') + '</div>'
+      + '<div class="grow"><div class="t" style="font-weight:700;font-size:16px">' + esc(s.ten) + '</div>'
+      + '<div class="m" style="font-size:13px;color:var(--text-2);word-break:break-all">' + (s.loai === 'xlsx' ? 'Excel' : 'Google Sheets') + (s.sheet ? ' · trang “' + esc(s.sheet) + '”' : '') + '</div>'
+      + '<div class="pills"><span class="pill ' + (ok ? 'good' : /^Lỗi/.test(s.trangThai) ? 'bad' : '') + '">' + esc(s.trangThai || 'Chưa chạy') + '</span>' + (s.lanCuoi ? '<span class="pill">Lần cuối ' + esc(s.lanCuoi) + '</span>' : '')
+      + (r ? '<span class="pill tint">+' + r.p.added + ' dự án · ' + r.p.updated + ' sửa</span><span class="pill tint">+' + r.g.added + ' gói · ' + r.g.updated + ' sửa</span>' : '') + '</div></div></div>'
+      + '<div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn sm danger" data-act="srcDel" data-i="' + i + '">' + ico('trash', 'sm') + '</button><button class="btn sm" data-act="srcEdit" data-i="' + i + '">' + ico('edit', 'sm') + ' Cấu hình</button>'
+      + '<button class="btn sm primary" data-act="srcRun" data-i="' + i + '">' + ico('refresh', 'sm') + ' Cập nhật dữ liệu</button></div></div>';
+  }).join('') : '<div class="empty glass flat" style="border-radius:var(--r-lg)">' + ico('db', 'lg') + '<br>Chưa có nguồn dữ liệu.<br>Bấm “Thêm nguồn dữ liệu” để nhập danh sách dự án từ Google Sheets hoặc Excel.</div>';
+}
+
+/* ---- trình hướng dẫn cấu hình nguồn ---- */
+let W = null;
+function newDraft(){ return { id:'', ten:'', loai:'gsheet', ref:'', fileId:'', fileName:'', sheet:'', headerRow:1, firstRow:'', lastRow:'', fillDown:true, map:{} }; }
+function openWizard(d){
+  W = { d: Object.assign(newDraft(), d || {}), P:null };
+  W.d.map = Object.assign({}, W.d.map);
+  const sh = openSheet('<div id="wiz"></div>', true); drawWizard();
+  if (W.d.id) readSource(false);
+}
+function drawWizard(){
+  const d = W.d, P = W.P, F = S.src.fields;
+  const guessList = P ? '<datalist id="dlcols">' + P.cols.map(c => '<option value="' + c.col + '">' + esc(c.col + ' — ' + c.text) + '</option>').join('') + '</datalist>' : '';
+  $('#wiz').innerHTML =
+    '<div class="head"><div class="grow"><h2>' + (d.id ? 'Cấu hình nguồn dữ liệu' : 'Thêm nguồn dữ liệu') + '</h2><div class="hint" style="margin:0">Bước 1: chọn nguồn · Bước 2: chỉ định vùng/ô · Bước 3: xem trước và lưu</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="grid"><div><label class="lbl">TÊN NGUỒN</label><input id="w_ten" class="field" value="' + esc(d.ten) + '" placeholder="Ví dụ: Danh mục dự án 2026"></div>'
+    + '<div class="seg glass inset" style="align-self:start"><button data-act="wType" data-v="gsheet" class="' + (d.loai === 'gsheet' ? 'on' : '') + '">Google Sheets</button><button data-act="wType" data-v="xlsx" class="' + (d.loai === 'xlsx' ? 'on' : '') + '">Excel (.xlsx)</button></div>'
+    + (d.loai === 'gsheet'
+      ? '<div><label class="lbl">URL GOOGLE SHEETS</label><input id="w_ref" class="field" value="' + esc(d.ref) + '" placeholder="https://docs.google.com/spreadsheets/d/…"><div class="hint">Cần chia sẻ quyền xem cho tài khoản chạy ứng dụng.</div></div>'
+      : '<div><label class="drop" for="w_file">' + ico('file', 'lg') + '<b>' + esc(d.fileName || (d.fileId ? 'Đã tải tệp Excel' : 'Chọn tệp Excel (.xlsx)')) + '</b><span class="hint">Tệp được lưu vào thư mục _NguonDuLieu trên Drive. Khi có bản mới, chọn lại tệp rồi bấm Cập nhật.</span></label><input type="file" id="w_file" accept=".xlsx,.xls" hidden>'
+        + '<div style="height:10px"></div><label class="lbl">HOẶC LIÊN KẾT TỆP EXCEL TRÊN GOOGLE DRIVE</label><input id="w_ref" class="field" value="' + esc(d.ref) + '" placeholder="https://drive.google.com/file/d/…"></div>')
+    + '<div><button class="btn" data-act="wRead">' + ico('search', 'sm') + ' Đọc nguồn</button></div></div>'
+    + (P ? guessList + '<h3 class="sec">Vùng đọc dữ liệu</h3><div class="grid g3">'
+      + '<div style="grid-column:1/-1"><label class="lbl">TRANG TÍNH</label><select id="w_sheet" class="field" data-in="wSheet">' + P.sheets.map(s => '<option' + (s === P.sheet ? ' selected' : '') + '>' + esc(s) + '</option>').join('') + '</select></div>'
+      + '<div><label class="lbl">DÒNG TIÊU ĐỀ</label><input id="w_hr" type="number" min="1" class="field" value="' + esc(d.headerRow) + '"></div>'
+      + '<div><label class="lbl">DÒNG DỮ LIỆU ĐẦU</label><input id="w_fr" type="number" min="1" class="field" value="' + esc(d.firstRow) + '" placeholder="mặc định: sau tiêu đề"></div>'
+      + '<div><label class="lbl">DÒNG CUỐI</label><input id="w_lr" type="number" min="1" class="field" value="' + esc(d.lastRow) + '" placeholder="đến hết"></div></div>'
+      + '<div class="row" style="margin:12px 4px 0;justify-content:space-between"><div><b>Điền xuống ô gộp</b><div class="hint" style="margin:0">Dòng trống mã dự án sẽ lấy theo dòng phía trên (cho bảng gộp ô)</div></div><button class="switch ' + (d.fillDown ? 'on' : '') + '" id="w_fd" data-act="swToggle"></button></div>'
+      + '<h3 class="sec">Chỉ định trường dữ liệu</h3>'
+      + '<div class="mapgrid">' + F.map(f => '<div><label class="lbl">' + f.label.toUpperCase() + (f.required ? ' *' : '') + '</label><input class="field" list="dlcols" data-map="' + f.key + '" value="' + esc(d.map[f.key] || '') + '" placeholder="' + (f.required ? 'bắt buộc' : 'bỏ trống nếu không lấy') + '"></div>').join('') + '</div>'
+      + '<div class="hint">Nhập <b>chữ cái cột</b> (B), <b>vùng</b> (B5:B200), <b>ô cố định</b> (C2 — dùng chung cho mọi dòng) hoặc <b>tiêu đề cột</b> (đặt trong ngoặc kép nếu ngắn: "Mã"). Bỏ trống trường nào thì không đọc/không cập nhật trường đó.</div>'
+      + '<h3 class="sec">Dữ liệu mẫu</h3><div class="scroll-x glass inset"><table class="t"><thead><tr>' + P.cols.slice(0, 12).map(c => '<th>' + c.col + '</th>').join('') + '</tr></thead><tbody>'
+      + P.sample.map(r => '<tr>' + P.cols.slice(0, 12).map((c, i) => '<td title="' + esc(r[i]) + '">' + esc(r[i]) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>'
+      + '<div id="w_res">' + (P.result ? resultHtml(P.result) : '') + '</div>'
+      + '<div class="row" style="margin-top:20px;justify-content:flex-end"><button class="btn" data-act="wPreview">' + ico('search', 'sm') + ' Xem trước kết quả</button><button class="btn" data-act="wSave" data-run="0">Lưu</button><button class="btn primary" data-act="wSave" data-run="1">' + ico('refresh', 'sm') + ' Lưu và nhập ngay</button></div>'
+      : '<div class="empty">Dán liên kết / chọn tệp rồi bấm “Đọc nguồn” để hiển thị các cột.</div>');
+}
+function resultHtml(r){
+  return '<h3 class="sec">Kết quả dự kiến</h3><div class="pills" style="margin:0 0 10px"><span class="pill good">Dự án: +' + r.projects.added + ' mới · ' + r.projects.updated + ' đổi tên · ' + r.projects.unchanged + ' không đổi</span>'
+    + '<span class="pill good">Gói thầu: +' + r.packages.added + ' mới · ' + r.packages.updated + ' cập nhật · ' + r.packages.unchanged + ' không đổi</span>' + (r.skipped ? '<span class="pill warn">' + r.skipped + ' dòng bị bỏ qua</span>' : '') + '</div>'
+    + '<div class="scroll-x glass inset"><table class="t"><thead><tr><th>Mã dự án</th><th>Tên dự án</th><th>Thư mục Drive sẽ dùng</th></tr></thead><tbody>'
+    + r.rows.map(x => '<tr><td>' + esc(x.maDA) + '</td><td title="' + esc(x.tenDA) + '">' + esc(x.tenDA) + '</td><td>' + esc(x.folder) + '</td></tr>').join('') + '</tbody></table></div>'
+    + (r.totalProjects > r.rows.length ? '<div class="hint">…và ' + (r.totalProjects - r.rows.length) + ' dự án khác.</div>' : '')
+    + (r.warnings.length ? '<div class="alert warn"><div>' + r.warnings.slice(0, 6).map(esc).join('<br>') + '</div></div>' : '');
+}
+function wizRead(){
+  const d = W.d, v = id => { const e = $('#' + id); return e ? e.value : null; };
+  if ($('#w_ten')) d.ten = v('w_ten'); if ($('#w_ref')) d.ref = v('w_ref');
+  if ($('#w_sheet')) d.sheet = v('w_sheet');
+  if ($('#w_hr')) { d.headerRow = +v('w_hr') || 1; d.firstRow = +v('w_fr') || ''; d.lastRow = +v('w_lr') || ''; d.fillDown = $('#w_fd').classList.contains('on'); }
+  $$('[data-map]').forEach(i => { d.map[i.dataset.map] = i.value.trim(); });
+  return d;
+}
+const GUESS = { maDA:['maduan', 'mada', 'madauan', 'maso'], tenDA:['tenduan', 'tenda', 'tencongtrinh', 'tenduantencongtrinh'], maGT:['magoithau', 'magt'], tenGT:['tengoithau', 'tengt'], tenNhaThau:['tennhathau', 'nhathau', 'donvithuchien'], emailNhaThau:['emailnhathau', 'email', 'mail'], msdnNhaThau:['msdn', 'masothue', 'mst'] };
+async function readSource(userClick){
+  wizRead();
+  try {
+    W.P = await call('importPreview', [S.token, Object.assign({}, W.d, { map:W.d.map.maDA && W.d.map.tenDA ? W.d.map : null })], 'Đang đọc nguồn dữ liệu…');
+    W.d.sheet = W.P.sheet;
+    if (!W.d.map.maDA && !W.d.map.tenDA) {   // gợi ý bản đồ theo tiêu đề cột
+      W.P.cols.forEach(c => { const k = normKey(c.text); Object.keys(GUESS).forEach(f => { if (!W.d.map[f] && k && GUESS[f].indexOf(k) >= 0) W.d.map[f] = c.col; }); });
+      if (W.d.map.maDA && W.d.map.tenDA) toast('Đã gợi ý trường theo tiêu đề cột — hãy kiểm tra lại.');
+    }
+    drawWizard();
+  } catch (e) { fail(e); }
+}
+async function previewMap(){
+  wizRead();
+  if (!W.d.map.maDA || !W.d.map.tenDA) return toast('Cần chỉ định Mã dự án và Tên dự án.', 'bad');
+  try { W.P = await call('importPreview', [S.token, W.d], 'Đang tính kết quả dự kiến…'); drawWizard(); $('#w_res').scrollIntoView({ behavior:'smooth', block:'center' }); } catch (e) { fail(e); }
+}
+async function saveSource(run){
+  wizRead();
+  try {
+    const r = await call('importSaveSource', [S.token, W.d], 'Đang lưu cấu hình…');
+    W.d.id = r.id; closeSheet(); toast('Đã lưu nguồn dữ liệu');
+    S.src = await api('importListSources', S.token); drawSrc();
+    if (run) runSource(r.id);
+  } catch (e) { fail(e); }
+}
+async function runSource(id){
+  try {
+    const r = await call('importRun', [S.token, id], 'Đang nhập dữ liệu và tạo thư mục Drive…');
+    showRunResult(r); S.src = await api('importListSources', S.token); drawSrc();
+  } catch (e) { fail(e); try { S.src = await api('importListSources', S.token); drawSrc(); } catch (_) {} }
+}
+function showRunResult(r, title){
+  openSheet('<div class="head"><div class="grow"><h2>' + (title || 'Đã cập nhật dữ liệu') + '</h2><div class="hint" style="margin:0">' + esc(r.at || '') + '</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="stats"><div class="stat glass flat"><b>' + r.projects.added + '</b><span>Dự án mới</span></div><div class="stat glass flat"><b>' + r.projects.updated + '</b><span>Dự án đổi tên</span></div>'
+    + '<div class="stat glass flat"><b>' + r.packages.added + '</b><span>Gói thầu mới</span></div><div class="stat glass flat"><b>' + r.packages.updated + '</b><span>Gói thầu cập nhật</span></div>'
+    + '<div class="stat glass flat"><b>' + r.folders.created + '</b><span>Thư mục tạo mới</span></div><div class="stat glass flat"><b>' + r.folders.renamed + '</b><span>Thư mục đổi tên</span></div></div>'
+    + (r.folders.pending ? alertBox('warn', r.folders.pending + ' thư mục chưa kịp xử lý — bấm “Chuẩn hóa thư mục Drive” để hoàn tất.') : '')
+    + (r.warnings && r.warnings.length ? alertBox('warn', '<div>' + r.warnings.slice(0, 8).map(esc).join('<br>') + '</div>') : '')
+    + (r.samples && r.samples.length ? '<h3 class="sec">Chi tiết thay đổi</h3><div class="scroll-x glass inset" style="max-height:30vh"><table class="t"><tbody>' + r.samples.map(s => '<tr><td>' + esc(s.loai) + '</td><td>' + esc(s.ma) + '</td><td title="' + esc(s.ten) + '">' + esc(s.ten) + (s.cu ? ' <span style="color:var(--text-3)">(trước: ' + esc(s.cu) + ')</span>' : '') + '</td></tr>').join('') + '</tbody></table></div>' : '')
+    + '<div class="row" style="margin-top:18px;justify-content:flex-end"><button class="btn primary" data-act="closeSheet">Xong</button></div>', true);
+}
+
+/* ============================== TÀI KHOẢN ============================== */
+function viewAccount(){
+  $('#vw').innerHTML = head('Tài khoản', 'Thông tin đăng nhập và tùy chọn giao diện.')
+    + '<div class="glass card"><dl class="kv"><dt>Email</dt><dd>' + esc(S.profile.email) + '</dd><dt>Vai trò</dt><dd><span class="pill tint">' + esc(S.profile.role || '—') + '</span></dd>'
+    + '<dt>Đơn vị</dt><dd>' + esc(S.profile.nhaThau || '—') + '</dd></dl>'
+    + '<div class="row" style="margin-top:20px"><button class="btn" data-act="pinOpen">' + ico('key', 'sm') + ' Đổi mã PIN</button><button class="btn" data-act="theme">' + ico(isDark() ? 'sun' : 'moon', 'sm') + ' Giao diện sáng / tối</button><button class="btn danger" data-act="logout">' + ico('logout', 'sm') + ' Đăng xuất</button></div></div>';
+}
+function openPin(){
+  openSheet('<div class="head"><div class="grow"><h2>Đổi mã PIN</h2></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="grid"><div><label class="lbl">PIN HIỆN TẠI</label><input id="pOld" type="password" class="field"></div><div><label class="lbl">PIN MỚI (tối thiểu 4 ký tự)</label><input id="pNew" type="password" class="field"></div>'
+    + '<div><label class="lbl">NHẬP LẠI PIN MỚI</label><input id="pNew2" type="password" class="field"></div><div id="pMsg" class="hint" style="color:var(--bad)"></div></div>'
+    + '<div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn" data-act="closeSheet">Hủy</button><button class="btn primary" data-act="pinSave">Xác nhận đổi</button></div>');
+}
+
+/* ============================== ĐIỀU PHỐI SỰ KIỆN ============================== */
+const H = {
+  async login(){
+    const email = $('#email').value.trim(), pin = $('#pin').value.trim();
+    if (!email || !pin) { $('#authMsg').textContent = 'Nhập email và mã PIN.'; return; }
+    $('#authMsg').textContent = '';
+    try {
+      const r = await call('login', [email, pin], 'Đang đăng nhập…');
+      S.token = r.token; S.profile = r.profile; store.set('tok', r.token); store.set('prof', JSON.stringify(r.profile)); S.tab = 'upload'; renderShell();
+    } catch (e) { $('#authMsg').textContent = e.message; }
+  },
+  theme: toggleTheme,
+  logout: () => logout(),
+  closeSheet,
+  tab: t => go(t.dataset.id),
+  upload: doUpload,
+  accToggle: t => { const id = t.dataset.id; S.projOpen[id] = !S.projOpen[id]; t.parentElement.classList.toggle('open', !!S.projOpen[id]); },
+  projF: t => { S.projF = t.dataset.v; $$('#pf button').forEach(b => b.classList.toggle('on', b === t)); drawProjList(); },
+  assign: t => openAssign(+t.dataset.p, +t.dataset.g),
+  asPick: t => { AS.pick = AS.list[+t.dataset.i]; $$('#aslist .item').forEach(e => e.style.outline = ''); t.style.outline = '2px solid var(--tint)';
+    if (!$('#asem').value || AS.pick.email) $('#asem').value = AS.pick.email || $('#asem').value; $('#asok').disabled = false; },
+  async assignSave(){
+    try {
+      await call('gtAssign', [S.token, AS.p.maDA, AS.g.maGT, AS.pick.key, $('#asem').value.trim(), $('#assave').checked], 'Đang gán nhà thầu…');
+      closeSheet(); toast('Đã gán nhà thầu'); viewProjects();
+    } catch (e) { fail(e); }
+  },
+  async unassign(){
+    if (!confirm('Gỡ nhà thầu và email khỏi gói thầu này?')) return;
+    try { await call('gtAssign', [S.token, AS.p.maDA, AS.g.maGT, '', '', false]); closeSheet(); toast('Đã gỡ nhà thầu'); viewProjects(); } catch (e) { fail(e); }
+  },
+  smart: openSmart,
+  async smApply(){
+    const links = $$('[data-sm=link]:checked').map(c => { const l = SM.links[+c.dataset.i]; return { maDA:l.maDA, maGT:l.maGT, ntKey:l.ntKey, useDirEmail:!!l.setEmail && !l.conflict }; });
+    const emails = $$('[data-sm=mail]:checked').map(c => SM.dirEmails[+c.dataset.i]);
+    try { const r = await call('gtSmartApply', [S.token, { links, emails }], 'Đang áp dụng…'); closeSheet(); toast('Đã liên kết ' + r.linked + ' gói thầu, bổ sung ' + r.emails + ' email'); if (S.tab === 'projects') viewProjects(); } catch (e) { fail(e); }
+  },
+  smAdd: t => { const u = SM.unmatched[+t.dataset.i]; openNtForm({ ten:u.ten, active:true }); },
+  ntF: t => { S.ntF = t.dataset.v; $$('.seg button', t.parentElement).forEach(b => b.classList.toggle('on', b === t)); drawNt(); },
+  ntNew: () => openNtForm({ active:true }),
+  ntEdit: t => openNtForm(S.nt.items[+t.dataset.i]),
+  swToggle: t => t.classList.toggle('on'),
+  async ntSave(){
+    const g = id => $('#nt_' + id).value.trim();
+    const o = { row:+g('row') || 0, ten:g('ten'), msdn:g('msdn'), daiDien:g('daiDien'), diaChi:g('diaChi'), sdt:g('sdt'), email:g('email'), stk:g('stk'), status:$('#nt_status').classList.contains('on') ? 'Hoạt động' : 'Ngừng hoạt động' };
+    try {
+      const r = await call('ntSave', [S.token, o], 'Đang lưu…'); closeSheet();
+      toast('Đã lưu nhà thầu' + (r.renamedPackages ? ' · cập nhật ' + r.renamedPackages + ' gói thầu' : '')); if (S.tab === 'contractors') viewContractors();
+    } catch (e) { fail(e); }
+  },
+  srcNew: () => openWizard(),
+  srcEdit: t => openWizard(S.src.sources[+t.dataset.i]),
+  srcRun: t => runSource(S.src.sources[+t.dataset.i].id),
+  async srcRunAll(){
+    try {
+      const rs = await call('importRunAll', [S.token], 'Đang cập nhật tất cả nguồn…');
+      const ok = rs.filter(x => x.ok), bad = rs.filter(x => !x.ok);
+      toast('Hoàn tất: ' + ok.length + ' nguồn thành công' + (bad.length ? ', ' + bad.length + ' lỗi' : ''), bad.length ? 'warn' : 'good');
+      if (bad.length) alert(bad.map(b => b.ten + ': ' + b.message).join('\n'));
+      S.src = await api('importListSources', S.token); drawSrc();
+    } catch (e) { fail(e); }
+  },
+  async srcDel(t){
+    const s = S.src.sources[+t.dataset.i];
+    if (!confirm('Xóa cấu hình nguồn “' + s.ten + '”?\nDữ liệu dự án đã nhập được giữ nguyên.')) return;
+    try { await call('importDeleteSource', [S.token, s.id]); S.src = await api('importListSources', S.token); drawSrc(); toast('Đã xóa cấu hình'); } catch (e) { fail(e); }
+  },
+  async syncFolders(){
+    try { const r = await call('syncFolders', [S.token], 'Đang chuẩn hóa thư mục…'); toast('Thư mục: ' + r.created + ' tạo mới · ' + r.renamed + ' đổi tên · ' + r.ok + ' đã đúng'); } catch (e) { fail(e); }
+  },
+  wType: t => { wizRead(); W.d.loai = t.dataset.v; W.P = null; drawWizard(); },
+  wRead: () => readSource(true),
+  wPreview: previewMap,
+  wSave: t => saveSource(t.dataset.run === '1'),
+  pinOpen: openPin,
+  async pinSave(){
+    const o = $('#pOld').value.trim(), n = $('#pNew').value.trim(), n2 = $('#pNew2').value.trim();
+    if (n.length < 4) { $('#pMsg').textContent = 'PIN mới tối thiểu 4 ký tự.'; return; }
+    if (n !== n2) { $('#pMsg').textContent = 'Nhập lại PIN chưa khớp.'; return; }
+    try { await call('changePin', [S.token, o, n], 'Đang đổi PIN…'); closeSheet(); toast('Đổi PIN thành công'); } catch (e) { $('#pMsg').textContent = e.message; }
+  }
+};
+const IN = {
+  loadPackages, pkgPick: validateFile,
+  projQ: el => { S.projQ = el.value; drawProjList(); },
+  ntQ: el => { S.ntQ = el.value; drawNt(); },
+  asQ: el => { clearTimeout(AS.timer); AS.timer = setTimeout(() => asSearch(el.value), 280); },
+  wSheet: async () => { wizRead(); await readSource(false); }
+};
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-act]'); if (!t || t.disabled) return;
+  const f = H[t.dataset.act]; if (f) { e.preventDefault(); Promise.resolve(f(t, e)).catch(fail); }
+});
+document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.in; if (k && IN[k] && e.target.tagName !== 'SELECT') IN[k](e.target); });
+document.addEventListener('change', e => {
+  const k = e.target.dataset && e.target.dataset.in; if (k && IN[k] && e.target.tagName === 'SELECT') IN[k](e.target);
+  if (e.target.id === 'w_file' && e.target.files[0]) wizUpload(e.target.files[0]);
+});
+function wizUpload(f){
+  wizRead();
+  busy(true, 'Đang tải tệp Excel lên…');
+  const rd = new FileReader();
+  rd.onload = () => api('importUploadFile', S.token, { name:f.name, dataBase64:rd.result.split(',')[1], mimeType:f.type }).then(r => {
+    busy(false); W.d.fileId = r.fileId; W.d.fileName = r.name; W.d.ref = ''; if (!W.d.ten) W.d.ten = r.name.replace(/\.[^.]+$/, ''); W.P = null; drawWizard(); readSource(false);
+  }).catch(e => { busy(false); fail(e); });
+  rd.onerror = () => { busy(false); toast('Không đọc được tệp.', 'bad'); };
+  rd.readAsDataURL(f);
+}
+
+/* ============================== KHỞI ĐỘNG ============================== */
+(function init(){
+  const th = store.get('theme'); if (th) applyTheme(th);
+  const tok = store.get('tok'), prof = store.get('prof');
+  if (tok && prof) { try { S.token = tok; S.profile = JSON.parse(prof); renderShell(); return; } catch (e) {} }
+  renderLogin();
+})();
+</script>

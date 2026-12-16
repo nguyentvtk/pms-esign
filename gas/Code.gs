@@ -1,43 +1,73 @@
 /****************************************************
  * PMS eSign — Quản lý và Xác thực tài liệu ký số
+ * Tác giả: ThS.KS Nguyễn Ngọc Nguyên
  * Phiên bản nâng cấp tuân thủ Nghị định 23/2025 VÀ Thông tư 15/2025
+ *
+ * Các tệp backend:
+ *   Code.gs               — lõi: đăng nhập, danh mục, nộp hồ sơ, thư mục dự án
+ *   ImportService.gs      — nhập / cập nhật danh sách dự án từ Google Sheets, Excel
+ *   ContractorService.gs  — danh bạ nhà thầu + gán nhà thầu cho gói thầu (ghép thông minh)
  ****************************************************/
 
 const CFG = {
   SHEET_ID      : '1mrm0_z0hFFlKAKu3ST--rTu5rNIp6HvkU85g0u1T2Fg',
   SHEET_TL      : 'TaiLieuKySo',
   SHEET_USERS   : 'NguoiDung',   // B: email, D: role
-  SHEET_DA      : 'DuAn',        // A: maDA | B: tenDA
-  SHEET_GT      : 'GoiThau',     // A: maDA | B: maGT | C: tenGT | D: tenNhaThau | E: emailNhaThau
-  DRIVE_FOLDER_ID : '17r-68vDCnGN6RxNu-TnHbe80BfbwVUYq'
+  SHEET_DA      : 'DuAn',        // A: maDA | B: tenDA | C: nguon | D: capNhat
+  SHEET_GT      : 'GoiThau',     // A: maDA | B: maGT | C: tenGT | D: tenNhaThau | E: emailNhaThau | F: tenDA | G: msdnNhaThau
+  SHEET_SRC     : 'NguonDuLieu', // cấu hình các nguồn nhập danh sách dự án (tự tạo)
+  DRIVE_FOLDER_ID : '17r-68vDCnGN6RxNu-TnHbe80BfbwVUYq',
+  SRC_FOLDER_NAME : '_NguonDuLieu', // thư mục chứa file Excel nguồn (nằm trong thư mục gốc)
+
+  // Danh bạ nhà thầu (bảng "TT Doanh nghiep")
+  NT_SHEET_ID   : '1nDHx33f0Bf7YEqk9mhAID4phUea5w89UDknU_PV4YjA',
+  NT_SHEET_NAME : 'Sheet1'
 };
+
+/**
+ * Bí mật KHÔNG viết trong mã. Đặt tại: Project Settings → Script Properties
+ *   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_THREAD_ID, VERIFY_TOKEN
+ * VERIFY_TOKEN phải trùng biến môi trường VERIFY_TOKEN của dự án Vercel (cổng /api/verify).
+ */
+function prop_(key){ return PropertiesService.getScriptProperties().getProperty(key) || ''; }
 
 const TELEGRAM = {
-  TOKEN     : '6645945101:AAE0dgJup-bJcdXr5WI30naV5kVpt0v3n9M',
-  CHAT_ID   : '-1002010998673',
-  THREAD_ID : 5
+  get TOKEN(){     return prop_('TELEGRAM_TOKEN'); },
+  get CHAT_ID(){   return prop_('TELEGRAM_CHAT_ID'); },
+  get THREAD_ID(){ return prop_('TELEGRAM_THREAD_ID'); }
 };
 
-// Cấu hình cổng kết nối kiểm tra chứng thư số quốc gia (NEAC) hoặc Vercel Cryptographic Backend 
+// Cổng kiểm tra chữ ký số (Vercel Cryptographic Backend)
 const VERIFY_GATEWAY = {
-  API_URL     : 'https://pms-esign.vercel.app/api/verify', // Hoặc endpoint backend Vercel xử lý mật mã của bạn
-  SP_ID       : 'pms_esign_commune',                     // Cấp bởi NEAC nếu kết nối liên thông trực tiếp
-  TOKEN       : 'chuoi_bi_mat_khong_ai_biet_123'
+  API_URL : 'https://pms-esign.vercel.app/api/verify',
+  SP_ID   : 'pms_esign_commune',
+  get TOKEN(){ return prop_('VERIFY_TOKEN'); }
 };
+
+// Các hành động cho phép gọi qua doPost (giao diện đặt trên Vercel). Luôn có token ở đối số đầu.
+const API_ACTIONS = [
+  'login', 'listProjects', 'listPackages', 'saveSignedOnly', 'changePin',
+  // nhập danh sách dự án
+  'importListSources', 'importUploadFile', 'importPreview', 'importSaveSource',
+  'importDeleteSource', 'importRun', 'importRunAll', 'syncFolders',
+  // nhà thầu & gói thầu
+  'ntList', 'ntSave', 'ntSetStatus',
+  'gtOverview', 'gtSuggest', 'gtAssign', 'gtSmartMatch', 'gtSmartApply'
+];
 
 /* ====================== HTML boot ====================== */
 function doGet() {
   return HtmlService.createTemplateFromFile('index')
     .evaluate()
-    .setTitle('PMS eSign — Upload Signed PDF')
+    .setTitle('PMS eSign — Cổng nộp hồ sơ ký số')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
 function include(name){ return HtmlService.createHtmlOutputFromFile(name).getContent(); }
 
 function doOptions(e) {
-  return ContentService.createTextOutput('')
-    .setMimeType(ContentService.MimeType.JSON);
+  return ContentService.createTextOutput('').setMimeType(ContentService.MimeType.JSON);
 }
 
 function doPost(e) {
@@ -46,7 +76,10 @@ function doPost(e) {
     let rawJson = '';
     const ct = (e.postData && e.postData.type) ? e.postData.type.toLowerCase() : '';
     if (ct.indexOf('application/x-www-form-urlencoded') >= 0) {
-      rawJson = decodeURIComponent((e.parameter && e.parameter.payload) || '{}');
+      const p = (e.parameter && e.parameter.payload) || '{}';
+      // e.parameter đã được giải mã; chỉ giải mã lần nữa nếu client mã hóa kép
+      try { JSON.parse(p); rawJson = p; }
+      catch (_) { rawJson = decodeURIComponent(p); }
     } else {
       rawJson = (e.postData && e.postData.contents) || '{}';
     }
@@ -54,16 +87,13 @@ function doPost(e) {
     const params = JSON.parse(rawJson);
     const action = params.action;
     const args   = params.args || [];
-    const allowed = ['login', 'listProjects', 'listPackages', 'saveSignedOnly', 'changePin'];
-    if (allowed.indexOf(action) === -1) throw new Error('Hành động không hợp lệ: ' + action);
-    const result = this[action].apply(null, args);
+    if (API_ACTIONS.indexOf(action) === -1) throw new Error('Hành động không hợp lệ: ' + action);
+    const result = globalThis[action].apply(null, args);
     res = { ok: true, data: result };
   } catch (err) {
     res = { ok: false, message: err.message };
   }
-
-  return ContentService.createTextOutput(JSON.stringify(res))
-    .setMimeType(ContentService.MimeType.JSON);
+  return ContentService.createTextOutput(JSON.stringify(res)).setMimeType(ContentService.MimeType.JSON);
 }
 
 /* ====================== Spreadsheet & Drive ====================== */
@@ -79,17 +109,65 @@ function ensureFolder_(parent, name){
 
 function getRoot_(){ return DriveApp.getFolderById(CFG.DRIVE_FOLDER_ID); }
 
-function removeDiacritics_(str){
-  return String(str||'').normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\u0111/g,'d').replace(/\u0110/g,'D')
-    .replace(/[^a-zA-Z0-9]/g,'');
+/** Bỏ dấu tiếng Việt (kể cả đ/Đ) */
+function stripVi_(s){
+  return String(s == null ? '' : s).normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/đ/g, 'd').replace(/Đ/g, 'D');
 }
 
-function getOrCreateProjectFolder(maDA, tenDA){
-  const folderName = String(maDA||'').trim() + '-' + removeDiacritics_(tenDA);
-  return ensureFolder_(getRoot_(), folderName);
+/**
+ * Tên dự án → không dấu, các từ nối bằng '_'.
+ * "Đường THU.01" → "Duong_THU_01";  "Trường Tiểu học Tân Hưng" → "Truong_Tieu_hoc_Tan_Hung"
+ */
+function slugifyName_(str, maxLen){
+  const words = stripVi_(str).replace(/[^a-zA-Z0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+  let out = words.join('_');
+  const lim = maxLen || 100;
+  if (out.length > lim) {
+    out = out.slice(0, lim);
+    const cut = out.lastIndexOf('_');
+    if (cut > 20) out = out.slice(0, cut);
+  }
+  return out;
 }
+
+/** Quy cách thư mục: [Mã dự án]-[Ten_du_an] */
+function projectFolderName_(maDA, tenDA){
+  const code = String(maDA || '').trim();
+  const slug = slugifyName_(tenDA);
+  return slug ? code + '-' + slug : code;
+}
+
+/** Lập chỉ mục các thư mục dự án trong thư mục gốc (đọc 1 lần, dùng cho cả đợt nhập) */
+function folderIndex_(){
+  const list = [];
+  const it = getRoot_().getFolders();
+  while (it.hasNext()) { const f = it.next(); list.push({ name: f.getName(), folder: f }); }
+  return list;
+}
+
+/**
+ * Tìm thư mục theo mã dự án (tên bắt đầu bằng "maDA-"); chưa có thì tạo; sai quy cách thì đổi tên.
+ * Đổi tên không làm đổi ID/đường dẫn nên các liên kết file đã lưu vẫn dùng được.
+ */
+function ensureProjectFolder_(maDA, tenDA, index){
+  const code = String(maDA || '').trim();
+  if (!code) throw new Error('Thiếu mã dự án.');
+  const list = index || folderIndex_();
+  const want = projectFolderName_(code, tenDA);
+  let hit = list.find(x => x.name === want) ||
+            list.find(x => x.name.indexOf(code + '-') === 0 || x.name === code);
+  if (hit) {
+    if (hit.name !== want) { hit.folder.setName(want); hit.name = want; return { folder: hit.folder, action: 'renamed', name: want }; }
+    return { folder: hit.folder, action: 'ok', name: want };
+  }
+  const nf = getRoot_().createFolder(want);
+  list.push({ name: want, folder: nf });
+  return { folder: nf, action: 'created', name: want };
+}
+
+function getOrCreateProjectFolder_(maDA, tenDA){ return ensureProjectFolder_(maDA, tenDA).folder; }
 
 function uniqueFileName_(folder, baseName){
   const dotIdx = baseName.lastIndexOf('.');
@@ -103,8 +181,25 @@ function uniqueFileName_(folder, baseName){
   return candidate;
 }
 
+/** Quản trị: tạo / đổi tên thư mục của TẤT CẢ dự án theo đúng quy cách */
+function syncFolders(token){
+  requireAdmin_(token);
+  const sh = getSpreadsheet_().getSheetByName(CFG.SHEET_DA);
+  const data = sh.getDataRange().getValues(); const hdr = data.shift() || [];
+  const ca = _findCol_(hdr, ['maDA','maduan','projectid','ma']);
+  const cb = _findCol_(hdr, ['tenDA','tenduan','projectname','ten']);
+  const index = folderIndex_();
+  const out = { created: 0, renamed: 0, ok: 0, total: 0 };
+  for (const r of data) {
+    const ma = String(r[ca] || '').trim(); if (!ma) continue;
+    out.total++;
+    out[ensureProjectFolder_(ma, String(r[cb] || ''), index).action]++;
+  }
+  return out;
+}
+
 /* ====================== Header helpers ====================== */
-function _rmDiacritics_(s){ return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
+function _rmDiacritics_(s){ return stripVi_(s); }
 function _normHeader_(s){ return _rmDiacritics_(s).toLowerCase().replace(/[^a-z0-9]+/g,''); }
 function _findCol_(hdr, aliases){
   const map = Object.fromEntries(hdr.map((h,i)=>[_normHeader_(h), i]));
@@ -115,6 +210,13 @@ function _emailsOfCell_(v){
   return String(v||'').split(/[;,]/).map(x=>x.trim().toLowerCase()).filter(Boolean);
 }
 function _roleIs_(role, target){ return _normHeader_(role) === _normHeader_(target); }
+
+/** Chạy fn trong khóa kịch bản để tránh ghi chồng khi nhiều người thao tác */
+function withLock_(fn){
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
 
 /* ====================== Auth ====================== */
 function getUserByEmail_(email){
@@ -145,13 +247,19 @@ function login(email,pin){
   if(String(u.pin||'') !== String(pin||'')) throw new Error('PIN không đúng.');
   const token=Utilities.getUuid();
   CacheService.getScriptCache().put('t:'+token, JSON.stringify(u), 3600);
-  return { token, profile:{ email:u.email, role:u.role, nhaThau:u.nhaThau } };
+  return { token, profile:{ email:u.email, role:u.role, nhaThau:u.nhaThau, isAdmin:_roleIs_(u.role,'Admin') } };
 }
 
 function assertAuth(token){
   const raw=CacheService.getScriptCache().get('t:'+token);
   if(!raw) throw new Error('Phiên đăng nhập hết hạn');
   return JSON.parse(raw);
+}
+
+function requireAdmin_(token){
+  const u = assertAuth(token);
+  if(!_roleIs_(u.role,'Admin')) throw new Error('Chức năng này chỉ dành cho tài khoản Admin.');
+  return u;
 }
 
 /* ====================== Danh mục Dự án ====================== */
@@ -175,7 +283,8 @@ function listProjects(token){
   const loginEmail = String(u.email||'').toLowerCase();
   const allowed = new Set();
   if(isAdmin){
-    for(const r of dGT){ allowed.add(String(r[c_maDA_GT]||'').trim()); }
+    // Admin thấy mọi dự án, kể cả dự án mới nhập chưa có gói thầu
+    for(const r of dDA){ allowed.add(String(r[c_maDA_DA]||'').trim()); }
   } else if(isUser){
     if(c_email_GT<0) return [];
     for(const r of dGT){
@@ -185,7 +294,10 @@ function listProjects(token){
   } else { return []; }
   return dDA
     .filter(r => allowed.has(String(r[c_maDA_DA]||'').trim()))
-    .map(r => ({ id:String(r[c_maDA_DA]||'').trim(), name:String(r[c_tenDA_DA]||'').trim() }));
+    .map(r => {
+      const id = String(r[c_maDA_DA]||'').trim(), name = String(r[c_tenDA_DA]||'').trim();
+      return { id, name, folder: projectFolderName_(id, name) };
+    });
 }
 
 /* ====================== Danh mục Gói thầu ====================== */
@@ -243,26 +355,20 @@ function getProjectAndPackageNames_(maDA, maGT){
   return {tenDA, tenGT};
 }
 
-/* ====================== KIỂM TRA PHÁP LÝ CHỮ KÝ SỐ ĐỘNG (Nâng cấp) ====================== */
-/**
- * Thực hiện kiểm tra tính hợp lệ Chữ ký số bằng giải pháp mật mã học động
- * Kết nối Gateway đạt chuẩn TLS 1.2+ tuân thủ Thông tư 15/2025/TT-BKHCN và Nghị định 23/2025/NĐ-CP
- */
+/* ====================== KIỂM TRA PHÁP LÝ CHỮ KÝ SỐ ĐỘNG ====================== */
 function verifyPdfHasSignature_(blob){
   const mime = (blob.getContentType()||'').toLowerCase();
   if(mime!=='application/pdf' && mime!=='application/octet-stream') {
     throw new Error('Chỉ tiếp nhận tệp định dạng PDF.');
   }
 
-  // Bước 1: Kiểm tra cấu trúc sơ bộ bằng Base64 Payload để tránh đẩy file rác lên Gateway
-  const bytes = blob.getBytes(); 
+  const bytes = blob.getBytes();
   const size = bytes.length;
   const cap = Math.min(size, 1024);
-  let headerStr = ''; 
+  let headerStr = '';
   for(let i=0; i<cap; i++) headerStr += String.fromCharCode(bytes[i]);
   if(!headerStr.startsWith('%PDF')) throw new Error('Tệp tải lên không phải định dạng PDF hợp lệ.');
 
-  // Bước 2: Đóng gói dữ liệu Base64 gửi sang Cổng kiểm tra chữ ký số động
   const base64Data = Utilities.base64Encode(bytes);
   const payload = {
     sp_id: VERIFY_GATEWAY.SP_ID,
@@ -279,24 +385,21 @@ function verifyPdfHasSignature_(blob){
   };
 
   try {
-    // Thực hiện gọi hàm kiểm tra chữ ký qua đường truyền bắt buộc mã hóa tối thiểu TLS 1.2
     const response = UrlFetchApp.fetch(VERIFY_GATEWAY.API_URL, options);
     const resCode  = response.getResponseCode();
     const resText  = response.getContentText();
-    
+
     if (resCode !== 200) {
       throw new Error('Cổng xác thực chữ ký số phản hồi lỗi hệ thống (Mã: ' + resCode + ').');
     }
 
     const result = JSON.parse(resText);
-    
-    // Kết quả trả về bắt buộc phải bóc tách trạng thái của TẤT CẢ các chữ ký có trên tài liệu
+
     if (!result.hasSignature) {
       throw new Error('Tài liệu chưa được thực hiện ký số.');
     }
-    
+
     if (!result.isValid) {
-      // Trường hợp phát hiện lỗi tính toàn vẹn hoặc chứng thư số không hợp lệ
       let detailedMsg = 'Tài liệu ký số không hợp lệ pháp lý.';
       if (result.signatures && result.signatures.length > 0) {
         const errorDetails = result.signatures
@@ -308,11 +411,11 @@ function verifyPdfHasSignature_(blob){
       }
       throw new Error(detailedMsg);
     }
-    
+
     const validSigs = (result.signatures || [])
       .filter(s => s.isValid)
       .map(s => s.signerName + ' (cấp bởi ' + (s.issuer || 'CA') + ')');
-    Logger.log('✅ Xác thực mật mã thành công. Tài liệu đáp ứng đủ điều kiện theo TT 15/2025/TT-BKHCN. Người ký hợp lệ: ' + validSigs.join(', '));
+    Logger.log('✅ Xác thực mật mã thành công. Người ký hợp lệ: ' + validSigs.join(', '));
     return true;
 
   } catch (e) {
@@ -324,12 +427,12 @@ function verifyPdfHasSignature_(blob){
 function saveSignedOnly(token, maDA, maGT, file, signedByCDT){
   const u = assertAuth(token);
   if(!file || !file.dataBase64) throw new Error('Thiếu dữ liệu tệp');
+  if(!String(maDA||'').trim()) throw new Error('Chưa chọn dự án.');
 
   const blob = Utilities.newBlob(
     Utilities.base64Decode(file.dataBase64), 'application/pdf', file.name||'upload.pdf'
   );
-  
-  // Thực hiện gọi hàm kiểm tra chữ ký số động nâng cấp theo chuẩn mới
+
   verifyPdfHasSignature_(blob);
 
   // Idempotency 15s
@@ -347,25 +450,24 @@ function saveSignedOnly(token, maDA, maGT, file, signedByCDT){
   const suffix    = signedByCDT ? '_signed_signed' : '_signed';
   const finalName = String(maDA||'').trim() + '-' + safeTenGT + suffix + '.pdf';
 
-  const projectFolder = getOrCreateProjectFolder(maDA, tenDA);
+  // Thư mục dự án: [Mã dự án]-[Ten_du_an]
+  const projectFolder = getOrCreateProjectFolder_(maDA, tenDA);
   const savedName     = uniqueFileName_(projectFolder, finalName);
   const gFile         = projectFolder.createFile(blob).setName(savedName).setDescription('Signed PDF');
   const fileUrl       = gFile.getUrl();
 
-  // Ghi vào Sheet
+  // Ghi vào Sheet (cột G = Trạng thái)
   getSpreadsheet_().getSheetByName(CFG.SHEET_TL)
-    .appendRow([new Date(), maDA, maGT, savedName, fileUrl, u.email||'']);
+    .appendRow([new Date(), maDA, maGT, savedName, fileUrl, u.email||'', 'SIGNED']);
 
-  // Telegram
   sendTelegram_(
-    '\uD83D\uDCC2 <b><a href="' + fileUrl + '">Tài liệu mới tải lên</a></b>\n'
-    + '\uD83D\uDCCC Dự án: ' + maDA + '-' + (tenDA||'') + '\n'
-    + '\uD83D\uDCCC Gói thầu: ' + (tenGT||'') + '\n'
-    + '\uD83D\uDC64 Người nộp: ' + (u.email||'') + '\n'
-    + '\uD83D\uDCCE File: <a href="' + fileUrl + '">' + savedName + '</a>'
+    '📂 <b><a href="' + fileUrl + '">Tài liệu mới tải lên</a></b>\n'
+    + '📌 Dự án: ' + maDA + '-' + (tenDA||'') + '\n'
+    + '📌 Gói thầu: ' + (tenGT||'') + '\n'
+    + '👤 Người nộp: ' + (u.email||'') + '\n'
+    + '📎 File: <a href="' + fileUrl + '">' + savedName + '</a>'
   );
 
-  // Email thông báo
   let emailStatus = '';
   try {
     if (!u.email) {
@@ -427,7 +529,7 @@ function saveSignedOnly(token, maDA, maGT, file, signedByCDT){
     Logger.log('Email error: ' + e.message);
   }
 
-  return { ok:true, url:fileUrl, name:savedName, id:gFile.getId(), emailStatus:emailStatus };
+  return { ok:true, url:fileUrl, name:savedName, id:gFile.getId(), folder:projectFolder.getName(), emailStatus:emailStatus };
 }
 
 /* ====================== Đổi PIN ====================== */
@@ -472,23 +574,13 @@ function sendTelegram_(msg){
   }catch(e){ Logger.log('Telegram error: '+e); }
 }
 
-/* ====================== TEST EMAIL ====================== */
-function testEmail(){
+/* ====================== TEST EMAIL (chỉ chạy thủ công trong trình soạn thảo) ====================== */
+function testEmail_(){
   const to = Session.getActiveUser().getEmail();
-  Logger.log('Gửi test đến: '+to);
-  try{
-    MailApp.sendEmail({
-      to,
-      subject:'[PMS eSign] ✅ Test email '+new Date().toLocaleTimeString('vi-VN'),
-      htmlBody:'<div style="font-family:Arial;padding:20px;">'
-        +'<h2 style="color:#2563eb;">✅ MailApp hoạt động bình thường</h2>'
-        +'<p>Thời gian: <b>'+new Date().toLocaleString('vi-VN')+'</b></p>'
-        +'<p>Email thông báo sau khi nộp hồ sơ sẽ hoạt động bình thường.</p>'
-        +'</div>'
-    });
-    Logger.log('✅ Gửi thành công đến: '+to);
-  }catch(e){
-    Logger.log('❌ Lỗi: '+e.message);
-    throw e;
-  }
+  MailApp.sendEmail({
+    to,
+    subject:'[PMS eSign] ✅ Test email '+new Date().toLocaleTimeString('vi-VN'),
+    htmlBody:'<div style="font-family:Arial;padding:20px;"><h2 style="color:#2563eb;">✅ MailApp hoạt động bình thường</h2></div>'
+  });
+  Logger.log('✅ Gửi thành công đến: '+to);
 }
