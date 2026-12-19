@@ -16,7 +16,7 @@ const CFG = {
   SHEET_DA      : 'DuAn',        // A: maDA | B: tenDA | C: nguon | D: capNhat
   SHEET_GT      : 'GoiThau',     // A: maDA | B: maGT | C: tenGT | D: tenNhaThau | E: emailNhaThau | F: tenDA | G: msdnNhaThau
   SHEET_SRC     : 'NguonDuLieu', // cấu hình các nguồn nhập danh sách dự án (tự tạo)
-  DRIVE_FOLDER_ID : '17r-68vDCnGN6RxNu-TnHbe80BfbwVUYq',
+  DRIVE_FOLDER_ID : '17FtwFFZrHtXV5h60wvy7F4o5Hab7NnyG',   // thư mục "Data" — nơi lưu tài liệu nhà thầu gửi lên
   SRC_FOLDER_NAME : '_NguonDuLieu', // thư mục chứa file Excel nguồn (nằm trong thư mục gốc)
 
   // Danh bạ nhà thầu (bảng "TT Doanh nghiep")
