@@ -363,3 +363,65 @@ function gtSmartApply(token, payload){
     return { linked, emails };
   });
 }
+
+/* ---------------- đồng bộ email theo MSDN ---------------- */
+/** Chuẩn hóa MSDN để so khớp: bỏ ký tự lạ, bỏ số 0 đầu (Sheets hay làm mất), tách hậu tố chi nhánh "-050". */
+function msdnKey_(s){
+  const t = String(s || '').replace(/[^0-9-]/g, '');
+  const p = t.split('-');
+  const base = (p[0] || '').replace(/^0+/, '');
+  return { base:base, full: base + (p[1] ? '-' + p[1] : '') };
+}
+
+/**
+ * Đồng bộ email nhà thầu giữa GoiThau và danh bạ "TT Doanh nghiep" theo MSDN.
+ * opts.mode: 'toGT' (danh bạ → GoiThau, mặc định), 'toDir' (GoiThau → danh bạ), 'both'
+ * opts.override: true thì ghi đè email đã có (mặc định chỉ điền ô trống)
+ * opts.dry: true thì chỉ xem trước, không ghi
+ */
+function gtSyncEmails(token, opts){
+  requireAdmin_(token);
+  opts = opts || {};
+  const mode = opts.mode || 'toGT', override = !!opts.override, dry = !!opts.dry;
+  return withLock_(() => {
+    const nt = ntLoad_(), gt = gtLoad_();
+    if (nt.idx.email < 0 && mode !== 'toGT') throw new Error('Danh bạ chưa có cột Email.');
+    // chỉ mục danh bạ: MSDN đầy đủ (kể cả chi nhánh) rồi đến MSDN gốc
+    const byFull = {}, byBase = {};
+    nt.list.forEach(o => {
+      if (!o.msdn) return; const k = msdnKey_(o.msdn); if (!k.base) return;
+      if (!byFull[k.full]) byFull[k.full] = o;
+      if (!byBase[k.base]) byBase[k.base] = [];
+      byBase[k.base].push(o);
+    });
+    const find = msdn => {
+      const k = msdnKey_(msdn); if (!k.base) return null;
+      if (byFull[k.full]) return byFull[k.full];
+      const L = byBase[k.base]; return L && L.length === 1 ? L[0] : null;   // nhiều chi nhánh mà không rõ thì bỏ qua
+    };
+    const out = { toGT:0, toDir:0, same:0, noMsdn:0, noMatch:0, noEmail:0, conflicts:[], samples:[] };
+    const note = s => { if (out.samples.length < 40) out.samples.push(s); };
+    const dirNew = {};   // dòng danh bạ → email mới (ghi 1 lần)
+    for (let r = 0; r < gt.rows.length; r++) {
+      const msdn = gt.get(r, 'msdn'), ten = gt.get(r, 'ntn'), gem = gt.get(r, 'email');
+      if (!msdn) { if (ten) out.noMsdn++; continue; }
+      const d = find(msdn);
+      if (!d) { out.noMatch++; continue; }
+      const dem = d.email;
+      if (dem && gem && String(dem).toLowerCase() === String(gem).toLowerCase()) { out.same++; continue; }
+      if ((mode === 'toGT' || mode === 'both') && dem && (!gem || override)) {
+        if (gem && gem !== dem) out.conflicts.push({ msdn, ten:d.ten, cu:gem, moi:dem });
+        if (!dry) setCell_(gt, r, 'email', dem);
+        out.toGT++; note({ chieu:'Danh bạ → GoiThau', ma:gt.get(r, 'maGT'), nhaThau:d.ten, email:dem });
+      } else if ((mode === 'toDir' || mode === 'both') && gem && (!dem || override) && nt.idx.email >= 0) {
+        if (!dirNew[d.row]) { dirNew[d.row] = { email:gem, ten:d.ten }; out.toDir++; note({ chieu:'GoiThau → Danh bạ', ma:gt.get(r, 'maGT'), nhaThau:d.ten, email:gem }); }
+      } else if (!dem && !gem) out.noEmail++;
+    }
+    if (!dry) {
+      flushModel_(gt);
+      Object.keys(dirNew).forEach(row => nt.sh.getRange(Number(row), nt.idx.email + 1).setValue(dirNew[row].email));
+    }
+    out.dry = dry;
+    return out;
+  });
+}

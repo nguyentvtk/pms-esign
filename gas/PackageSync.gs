@@ -168,7 +168,7 @@ function pkgSyncCore_(cfg, dry){
     { key:'tenDA', aliases:['tenDA','tenduan','projectname'], create:'tenDA' },
     { key:'msdn',  aliases:['msdnNhaThau','msdn'], create:'msdnNhaThau' }
   ], dry);
-  m.text = { maDA:1, maGT:1 };
+  m.text = { maGT:1 };
   const cell = (r, k) => cleanStr_(m.rows[r][m.idx[k]]);
 
   // danh bạ nhà thầu (nếu mở được)
@@ -279,7 +279,7 @@ function pkgSyncCore_(cfg, dry){
       { key:'nguon', aliases:['nguon'], create:'nguon' },
       { key:'cap', aliases:['capNhat'], create:'capNhat' }
     ], dry);
-    mDA.text = { maDA:1 };
+    mDA.text = {};
     const have = new Set(mDA.rows.map(r => String(r[mDA.idx.maDA] || '').trim()));
     mDA.rows.forEach(r => names.set(String(r[mDA.idx.maDA] || '').trim(), String(r[mDA.idx.tenDA] || '').trim()));
     targets.forEach(t => { if (!names.get(t.maDA)) names.set(t.maDA, t.tenDA); });

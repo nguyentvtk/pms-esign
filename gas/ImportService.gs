@@ -279,7 +279,7 @@ function applyRecords_(rec, srcName, dry){
     { key:'nguon', aliases:['nguon'], create:'nguon' },
     { key:'cap',   aliases:['capNhat'], create:'capNhat' }
   ], dry);
-  mDA.text = { maDA:1 };
+  mDA.text = {};
   const byDA = new Map(); mDA.rows.forEach((r, i) => byDA.set(String(r[mDA.idx.maDA] || '').trim(), i));
   const finalName = new Map();
   rec.projects.forEach(p => {
@@ -313,7 +313,7 @@ function applyRecords_(rec, srcName, dry){
     { key:'tenDA', aliases:['tenDA','tenduan','projectname'], create:'tenDA' },
     { key:'msdn',  aliases:['msdnNhaThau','msdn'], create:'msdnNhaThau' }
   ], dry);
-  mGT.text = { maDA:1, maGT:1 };
+  mGT.text = { maGT:1 };
   const byGT = new Map(); mGT.rows.forEach((r, i) => byGT.set(String(r[mGT.idx.maDA] || '').trim() + '|' + String(r[mGT.idx.maGT] || '').trim(), i));
   const mapped = new Set(rec.mapped || []);
   rec.packages.forEach(g => {

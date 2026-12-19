@@ -261,6 +261,7 @@ function drawProjects(){
   $('#pbar').innerHTML = '<div class="row" style="margin:16px 0 14px">'
     + '<label class="search glass inset">' + ico('search', 'sm') + '<input id="pq" placeholder="Tìm mã dự án, tên dự án, gói thầu, nhà thầu…" value="' + esc(S.projQ) + '" data-in="projQ"></label>'
     + '<div class="seg glass inset" id="pf">' + [['all', 'Tất cả'], ['nont', 'Thiếu nhà thầu'], ['noem', 'Thiếu email'], ['unl', 'Chưa khớp']].map(x => '<button data-act="projF" data-v="' + x[0] + '" class="' + (S.projF === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>'
+    + '<button class="btn glass" data-act="emailSync">' + ico('refresh', 'sm') + ' Đồng bộ email</button>'
     + '<button class="btn primary" data-act="smart">' + ico('spark', 'sm') + ' Ghép thông minh</button></div>';
   drawProjList();
 }
@@ -327,6 +328,26 @@ async function asSearch(q){
       + (o.why ? ' <span class="pill good" style="margin-left:4px">' + ico('spark', 'sm') + esc(o.why) + '</span>' : '') + '</div></div></div>').join('')
       : '<div class="empty">Không có nhà thầu phù hợp.</div>';
   } catch (e) { box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+}
+
+/* ---- đồng bộ email theo MSDN ---- */
+let ES = { mode:'toGT', override:false };
+async function openEmailSync(){
+  let r;
+  try { r = await call('gtSyncEmails', [S.token, { mode:ES.mode, override:ES.override, dry:true }], 'Đang đối chiếu MSDN…'); } catch (e) { return fail(e); }
+  const modes = [['toGT', 'Danh bạ → Gói thầu'], ['toDir', 'Gói thầu → Danh bạ'], ['both', 'Hai chiều']];
+  openSheet(
+    '<div class="head"><div class="grow"><h2>' + ico('refresh') + ' Đồng bộ email theo MSDN</h2><div class="hint" style="margin:0">Đối chiếu MSDN giữa sheet GoiThau và danh bạ "TT Doanh nghiep" (cột Email)</div></div><button class="icon-btn glass flat" data-act="closeSheet">' + ico('x') + '</button></div>'
+    + '<div class="seg glass inset" style="margin-bottom:12px">' + modes.map(x => '<button data-act="esMode" data-v="' + x[0] + '" class="' + (ES.mode === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>'
+    + '<label class="item glass flat" style="padding:10px 14px;cursor:pointer;margin-bottom:12px"><input type="checkbox" class="check" data-act="esOver"' + (ES.override ? ' checked' : '') + '><div class="grow"><div class="t" style="font-size:14px">Ghi đè email đã có</div><div class="m" style="margin:0">Mặc định chỉ điền ô trống</div></div></label>'
+    + '<div class="pills" style="margin:0 0 12px"><span class="pill tint">' + r.toGT + ' → Gói thầu</span><span class="pill tint">' + r.toDir + ' → Danh bạ</span><span class="pill good">' + r.same + ' đã trùng</span>'
+    + (r.noMatch ? '<span class="pill warn">' + r.noMatch + ' MSDN chưa có trong danh bạ</span>' : '') + (r.noMsdn ? '<span class="pill warn">' + r.noMsdn + ' gói chưa có MSDN</span>' : '')
+    + (r.conflicts.length ? '<span class="pill bad">' + r.conflicts.length + ' email bị ghi đè</span>' : '') + '</div>'
+    + (r.samples.length ? '<div class="list" style="max-height:34vh;overflow:auto">' + r.samples.map(x => '<div class="item glass flat" style="padding:10px 14px"><div class="grow"><div class="m" style="margin:0">' + esc(x.chieu + ' · ' + x.ma) + '</div><div class="t" style="font-size:14px">' + esc(x.nhaThau) + '</div><div class="m" style="margin:0">' + esc(x.email) + '</div></div></div>').join('') + '</div>' : '<div class="empty">Không có email nào cần đồng bộ.</div>')
+    + '<div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn primary" data-act="esRun"' + (r.toGT + r.toDir ? '' : ' disabled') + '>Áp dụng</button></div>');
+}
+async function runEmailSync(){
+  try { const r = await call('gtSyncEmails', [S.token, { mode:ES.mode, override:ES.override, dry:false }], 'Đang đồng bộ…'); closeSheet(); toast('Đã cập nhật ' + r.toGT + ' gói thầu và ' + r.toDir + ' nhà thầu trong danh bạ'); if (S.tab === 'projects') viewProjects(); } catch (e) { fail(e); }
 }
 
 /* ---- ghép thông minh ---- */
@@ -586,6 +607,10 @@ const H = {
     try { await call('gtAssign', [S.token, AS.p.maDA, AS.g.maGT, '', '', false]); closeSheet(); toast('Đã gỡ nhà thầu'); viewProjects(); } catch (e) { fail(e); }
   },
   smart: openSmart,
+  emailSync: openEmailSync,
+  esRun: runEmailSync,
+  esMode: el => { ES.mode = el.dataset.v; openEmailSync(); },
+  esOver: el => { ES.override = !!el.checked; openEmailSync(); },
   async smApply(){
     const links = $$('[data-sm=link]:checked').map(c => { const l = SM.links[+c.dataset.i]; return { maDA:l.maDA, maGT:l.maGT, ntKey:l.ntKey, useDirEmail:!!l.setEmail && !l.conflict }; });
     const emails = $$('[data-sm=mail]:checked').map(c => SM.dirEmails[+c.dataset.i]);
