@@ -1,5 +1,6 @@
 // src/app/api/verify-file/route.js
 import verifyPDF from '@qlever-llc/verify-pdf';
+import { describeSignature, explainFailure } from '../../../lib/sigFallback';
 
 // Hàm khôi phục chuỗi Tiếng Việt bị lỗi font (mojibake) do decode sai sang Latin1
 function cleanMojibake(str) {
@@ -96,10 +97,13 @@ async function handlePost(request) {
     }
 
     if (!result.signatures || result.signatures.length === 0) {
+      // Thư viện không đọc được chữ ký nhưng tệp CÓ vùng chữ ký: giải thích đúng nguyên nhân thay vì báo "chưa ký số"
+      const info = describeSignature(pdfBuffer);
       return Response.json({
-        hasSignature: false,
+        hasSignature: true,
         isValid: false,
-        message: "Tài liệu chưa được thực hiện ký số."
+        signatures: [{ isValid: false, signerName: (info && info.signer) || 'Chữ ký số', issuer: (info && info.issuer) || '', error: explainFailure(info, result.message) }],
+        message: explainFailure(info, result.message)
       });
     }
 
