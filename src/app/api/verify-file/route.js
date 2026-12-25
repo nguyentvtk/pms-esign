@@ -1,6 +1,6 @@
 // src/app/api/verify-file/route.js
 import verifyPDF from '@qlever-llc/verify-pdf';
-import { describeSignature, explainFailure } from '../../../lib/sigFallback';
+import { describeSignature, explainFailure, verifyNoAttrs } from '../../../lib/sigFallback';
 
 // Hàm khôi phục chuỗi Tiếng Việt bị lỗi font (mojibake) do decode sai sang Latin1
 function cleanMojibake(str) {
@@ -97,6 +97,13 @@ async function handlePost(request) {
     }
 
     if (!result.signatures || result.signatures.length === 0) {
+      // Chữ ký CMS không có authenticated attributes (Foxit...): tự xác thực bằng node-forge
+      const alt = verifyNoAttrs(pdfBuffer);
+      if (alt && alt.some(x => x.selfSigned)) alt.forEach(x => { x.authenticity = false; });
+      if (alt) result = { ...result, signatures: alt };
+    }
+
+    if (!result.signatures || result.signatures.length === 0) {
       // Thư viện không đọc được chữ ký nhưng tệp CÓ vùng chữ ký: giải thích đúng nguyên nhân thay vì báo "chưa ký số"
       const info = describeSignature(pdfBuffer);
       return Response.json({
@@ -121,7 +128,7 @@ async function handlePost(request) {
 
       const integrityOk = sig.integrity === true;
       const expired = sig.expired === true;
-      const isTrustedCA = checkTrustedCA(rawIssuerName) || sig.authenticity === true;
+      const isTrustedCA = sig.selfSigned !== true && (checkTrustedCA(rawIssuerName) || sig.authenticity === true);
 
       let isValidSig = integrityOk && !expired && isTrustedCA;
       let error = "";
